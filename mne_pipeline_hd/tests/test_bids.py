@@ -1,7 +1,7 @@
 """BIDS exports using small on-disk recordings, without downloaded test data."""
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -60,7 +60,7 @@ def _raw(project, name, *, day=2, kind="meg", first_samp=0):
         ch_types="mag" if kind == "meg" else "eeg",
     )
     raw = mne.io.RawArray(np.zeros((2, 300)), info, first_samp=first_samp)
-    raw.set_meas_date(datetime(2020, 1, day, tzinfo=timezone.utc))
+    raw.set_meas_date(datetime(2020, 1, day, tzinfo=UTC))
     if kind == "eeg":
         raw.set_montage("standard_1020")
     raw.info["subject_info"] = {
@@ -368,7 +368,7 @@ def _session_info(day=1, offset=None):
         dig = montage.dig
     return {
         "dig": dig,
-        "meas_date": datetime(2020, 1, day, tzinfo=timezone.utc) if day else None,
+        "meas_date": datetime(2020, 1, day, tzinfo=UTC) if day else None,
     }
 
 
@@ -447,7 +447,7 @@ def test_infer_sessions_requires_unambiguous_metadata(failure):
 
 
 def test_digitization_matching():
-    from mne_pipeline_hd.pipeline.pipeline_utils import digitizations_match
+    from mne_nodes.backend.bids_mapping import digitizations_match
 
     first = _session_info(1, 0)["dig"]
     assert digitizations_match(first, _session_info(1, 0.5e-6)["dig"])

@@ -3,7 +3,7 @@
 import json
 import re
 import shutil
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +19,7 @@ from mne_bids import (
 )
 from mne_nodes.backend.bids_mapping import (
     BIDSRecording,
+    coordinate_acquisitions,
     infer_bids_sessions,
     recordings_from_pattern,
 )
@@ -296,33 +297,6 @@ def _description(root, name, derivative=False, metadata=None):
     )
 
 
-def _coordinate_acquisitions(entries, raws):
-    """Separate exact digitizations when coordinate sidecars would share a path."""
-    groups = defaultdict(list)
-    for name, subject, session in entries:
-        groups[(subject, session)].append(name)
-    acquisitions = {}
-    for names in groups.values():
-        setups = {}
-        for name in sorted(names):
-            dig = raws[name].info["dig"] or []
-            signature = tuple(
-                (
-                    int(point["kind"]),
-                    int(point["ident"]),
-                    int(point["coord_frame"]),
-                    tuple(float(value) for value in point["r"]),
-                )
-                for point in dig
-            )
-            setups.setdefault(signature, []).append(name)
-        if len(setups) > 1:
-            for index, setup_names in enumerate(setups.values(), 1):
-                for name in setup_names:
-                    acquisitions[name] = f"coords{index:02}"
-    return acquisitions
-
-
 def export_project_bids(
     project,
     destination,
@@ -455,13 +429,13 @@ def export_project_bids(
                 "Only electrophysiology metadata is anonymized. MRI and native "
                 "FreeSurfer files may contain identifying information and are not defaced."
             )
-        acquisitions = _coordinate_acquisitions(
+        acquisitions = coordinate_acquisitions(
             [(r.name, r.subject, r.session) for r in recordings]
             + [
                 (name, "emptyroom", raws[name].info["meas_date"].strftime("%Y%m%d"))
                 for name in empty_names
             ],
-            raws,
+            {name: raw.info for name, raw in raws.items()},
         )
         progress("Export metadata prepared.", advance=True)
         with TemporaryDirectory(prefix=".bids-export-", dir=destination.parent) as temp:
