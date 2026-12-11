@@ -82,6 +82,10 @@ line-length = 88
 # Minimal supported version
 target-version = "py311"
 
+[tool.ruff.lint]
+# Keep the rules Ruff selected by default before 0.17
+select = ["E4", "E7", "E9", "F"]
+
 # For type checking
 [tool.pyright.defineConstant]
 PYQT5 = true
