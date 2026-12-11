@@ -32,6 +32,20 @@ def test_checklist(qtbot):
     assert checked == ["b"]
 
 
+def test_add_files_empty_room_check():
+    """Views pass the check state as integer, also under PySide6."""
+    import pandas as pd
+    from qtpy.QtCore import Qt
+
+    from mne_pipeline_hd.gui.models import AddFilesModel
+
+    df = pd.DataFrame([["a", ".fif", 0, "a.fif"]])
+    df.columns = ["Name", "File-Type", "Empty-Room?", "Path"]
+    model = AddFilesModel(df)
+    model.setData(model.index(0, 2), 2, Qt.CheckStateRole)
+    assert model._data.iloc[0, 2] == 1
+
+
 def test_timed_messagebox(qtbot):
     """Test TimedMessageBox."""
     from mne_pipeline_hd.gui.base_widgets import TimedMessageBox

@@ -12,7 +12,6 @@ jobs:
       matrix:
         os: [ ubuntu, windows, macos ]
         python: [ '3.13' ]
-        qt : [ 'PyQt5' ]
     name: Run tests on ${{ matrix.os }} - ${{matrix.python}}
     runs-on: ${{ matrix.os }}-latest
     defaults:
@@ -33,7 +32,6 @@ jobs:
       - name: Installation with dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install ${{ matrix.qt }}
           python -m pip install -ve ".[dev]"
       - name: Get testing version
         run: |
