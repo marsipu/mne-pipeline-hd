@@ -3,9 +3,9 @@
 import json
 import re
 import shutil
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,12 +17,20 @@ from mne_bids import (
     write_anat,
     write_raw_bids,
 )
-
-from mne_pipeline_hd.pipeline.pipeline_utils import (
-    digitizations_match,
-    logger,
-    type_json_hook,
+from mne_nodes.backend.bids_mapping import (
+    BIDSRecording,
+    coordinate_acquisitions,
+    infer_bids_sessions,
+    recordings_from_pattern,
 )
+from mne_nodes.backend.bids_mapping import (
+    convert_run_labels as _convert_run_labels,
+)
+from mne_nodes.backend.bids_mapping import (
+    validate_bids_label as _validate_label,
+)
+
+from mne_pipeline_hd.pipeline.pipeline_utils import logger, type_json_hook
 
 # Exclude bem/ and other pipeline-generated source models and inverse solutions.
 FREESURFER_DIRECTORIES = ("mri", "surf", "label", "stats", "scripts")
@@ -61,17 +69,6 @@ def validate_dataset_description(description):
             )
 
 
-@dataclass
-class BIDSRecording:
-    """User-supplied BIDS entities for one original project recording."""
-
-    name: str
-    subject: str
-    task: str = "task"
-    session: str = ""
-    run: str = ""
-
-
 def default_bids_mapping(project, *, shared_mris=()):
     """Suggest non-identifying labels, grouping recordings by assigned MRI."""
     subjects = {}
@@ -106,38 +103,6 @@ def default_bids_mapping(project, *, shared_mris=()):
     return recordings, mri_subjects
 
 
-def _validate_label(value, label, optional=False):
-    if optional and not value:
-        return
-    if not isinstance(value, str) or re.fullmatch(r"[A-Za-z0-9]+", value) is None:
-        raise ValueError(f"{label} must contain only ASCII letters and digits.")
-
-
-def _convert_run_labels(recordings):
-    groups = defaultdict(list)
-    for recording in recordings:
-        _validate_label(recording.run, "run", optional=True)
-        groups[(recording.subject, recording.session, recording.task)].append(recording)
-    for group in groups.values():
-        used = {int(recording.run) for recording in group if recording.run.isdigit()}
-        labels = sorted(
-            {
-                recording.run
-                for recording in group
-                if recording.run and not recording.run.isdigit()
-            }
-        )
-        mapping = {}
-        number = 1
-        for label in labels:
-            while number in used:
-                number += 1
-            mapping[label] = str(number)
-            number += 1
-        for recording in group:
-            recording.run = mapping.get(recording.run, recording.run)
-
-
 def bids_mapping_from_pattern(
     project,
     recordings,
@@ -156,42 +121,10 @@ def bids_mapping_from_pattern(
     valid before they can be applied. Nonnumeric run labels are sorted within each
     subject/session/task group and assigned the lowest unused positive integers.
     """
-    entities = ("subject", "session", "task", "run")
-    if not pattern.strip():
-        raise ValueError("Enter a filename pattern.")
-    for entity in entities:
-        expression = r"[A-Za-z0-9]+"
-        pattern = pattern.replace("{" + entity + "}", f"(?P<{entity}>{expression})")
-    try:
-        regex = re.compile(pattern)
-    except re.error as error:
-        raise ValueError(f"Invalid filename pattern: {error}") from error
-    unknown = set(regex.groupindex) - set(entities)
-    if unknown:
-        raise ValueError(f"Unknown BIDS groups: {', '.join(sorted(unknown))}.")
-    if not regex.groupindex:
-        raise ValueError("Include at least one subject, session, task or run group.")
-    derived = []
-    unmatched = []
-    for recording in recordings:
-        match = regex.fullmatch(recording.name)
-        if match is None:
-            unmatched.append(recording.name)
-        else:
-            derived.append(
-                replace(
-                    recording,
-                    **{
-                        entity: value or ""
-                        for entity, value in match.groupdict().items()
-                    },
-                )
-            )
-    if not derived:
-        raise ValueError(f"Pattern did not match: {', '.join(unmatched)}.")
+    derived, unmatched, entities = recordings_from_pattern(recordings, pattern)
     if session_infos is not None:
         derived = infer_bids_sessions(derived, session_infos)
-    if "run" in regex.groupindex:
+    if "run" in entities:
         matched_names = {recording.name for recording in derived}
         _convert_run_labels(
             derived
@@ -204,7 +137,7 @@ def bids_mapping_from_pattern(
             ]
         )
     mri_subjects = dict(mri_subjects)
-    if "subject" in regex.groupindex:
+    if "subject" in entities:
         assigned_subjects = {}
         for recording in derived:
             mri = project.meeg_to_fsmri.get(recording.name)
@@ -232,91 +165,6 @@ def bids_mapping_from_pattern(
     return [
         matched.get(recording.name, replace(recording)) for recording in recordings
     ], mri_subjects
-
-
-def infer_bids_sessions(recordings, infos):
-    """Fill blank sessions per subject using digitization, then recording dates."""
-    derived = [replace(recording) for recording in recordings]
-    subjects = defaultdict(list)
-    for recording in derived:
-        subjects[recording.subject].append(recording)
-    for subject, members in subjects.items():
-        if all(recording.session for recording in members):
-            continue
-        groups = []
-        ordered = sorted(members, key=lambda recording: recording.name)
-        for recording in ordered:
-            dig = infos[recording.name]["dig"]
-            if not dig:
-                continue
-            matches = [
-                group
-                for group in groups
-                if digitizations_match(dig, infos[group[0].name]["dig"])
-            ]
-            if len(matches) > 1:
-                raise ValueError(
-                    f"Ambiguous digitization session for {recording.name}."
-                )
-            if matches:
-                matches[0].append(recording)
-            else:
-                groups.append([recording])
-        for recording in ordered:
-            info = infos[recording.name]
-            if info["dig"]:
-                continue
-            date = info["meas_date"]
-            if date is None:
-                if not recording.session:
-                    raise ValueError(
-                        f"Cannot infer session for {recording.name}: no digitization "
-                        "or measurement date. Supply a session label."
-                    )
-                continue
-            matches = [
-                group
-                for group in groups
-                if any(
-                    infos[item.name]["meas_date"] is not None
-                    and infos[item.name]["meas_date"].date() == date.date()
-                    for item in group
-                )
-            ]
-            if len(matches) > 1:
-                if not recording.session:
-                    raise ValueError(
-                        f"Multiple digitization sessions on the measurement date of "
-                        f"{recording.name}. Supply a session label."
-                    )
-                continue
-            if matches:
-                matches[0].append(recording)
-            else:
-                groups.append([recording])
-        used = {recording.session for recording in members if recording.session}
-        number = 1
-        for group in groups:
-            missing = [recording for recording in group if not recording.session]
-            if not missing:
-                continue
-            labels = {recording.session for recording in group if recording.session}
-            if len(labels) > 1:
-                raise ValueError(
-                    f"Conflicting supplied sessions for subject {subject}; "
-                    "supply sessions for the remaining recordings."
-                )
-            if labels:
-                label = labels.pop()
-            else:
-                while f"{number:02}" in used:
-                    number += 1
-                label = f"{number:02}"
-                used.add(label)
-            for recording in missing:
-                recording.session = label
-                logger().info(f"Inferred BIDS session {label} for {recording.name}")
-    return derived
 
 
 def validate_bids_mapping(
@@ -447,33 +295,6 @@ def _description(root, name, derivative=False, metadata=None):
         generated_by=[{"Name": root.name}] if derivative else None,
         **metadata,
     )
-
-
-def _coordinate_acquisitions(entries, raws):
-    """Separate exact digitizations when coordinate sidecars would share a path."""
-    groups = defaultdict(list)
-    for name, subject, session in entries:
-        groups[(subject, session)].append(name)
-    acquisitions = {}
-    for names in groups.values():
-        setups = {}
-        for name in sorted(names):
-            dig = raws[name].info["dig"] or []
-            signature = tuple(
-                (
-                    int(point["kind"]),
-                    int(point["ident"]),
-                    int(point["coord_frame"]),
-                    tuple(float(value) for value in point["r"]),
-                )
-                for point in dig
-            )
-            setups.setdefault(signature, []).append(name)
-        if len(setups) > 1:
-            for index, setup_names in enumerate(setups.values(), 1):
-                for name in setup_names:
-                    acquisitions[name] = f"coords{index:02}"
-    return acquisitions
 
 
 def export_project_bids(
@@ -608,13 +429,13 @@ def export_project_bids(
                 "Only electrophysiology metadata is anonymized. MRI and native "
                 "FreeSurfer files may contain identifying information and are not defaced."
             )
-        acquisitions = _coordinate_acquisitions(
+        acquisitions = coordinate_acquisitions(
             [(r.name, r.subject, r.session) for r in recordings]
             + [
                 (name, "emptyroom", raws[name].info["meas_date"].strftime("%Y%m%d"))
                 for name in empty_names
             ],
-            raws,
+            {name: raw.info for name, raw in raws.items()},
         )
         progress("Export metadata prepared.", advance=True)
         with TemporaryDirectory(prefix=".bids-export-", dir=destination.parent) as temp:

@@ -17,6 +17,7 @@ import mne
 import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
+from mne_nodes.backend.bids_mapping import digitizations_match
 from qtpy import compat
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
@@ -81,7 +82,6 @@ from mne_pipeline_hd.pipeline.loading import FSMRI, MEEG, Group
 from mne_pipeline_hd.pipeline.pipeline_utils import (
     QS,
     compare_filep,
-    digitizations_match,
     logger,
 )
 
