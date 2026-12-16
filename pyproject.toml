@@ -9,7 +9,7 @@ authors = [
 ]
 description = "A Pipeline-GUI for MNE-Python from MEG-Lab Heidelberg"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 license = { file = "LICENSE" }
 keywords = ["mne-python", "meg", "eeg", "pipeline", "gui", "heidelberg"]
 classifiers = [
@@ -25,6 +25,7 @@ dependencies = [
     "mne-qt-browser",
     "mne-connectivity",
     "mne-bids>=0.14",
+    "mne-nodes",
     "pybv>=0.7.5",
     # MNE related
     "vtk", # needed for CIs
@@ -33,7 +34,8 @@ dependencies = [
     "autoreject",
     "h5io",
     "h5netcdf",
-    "PyQt5",
+    # Same binding as mne-nodes; the code uses it through qtpy.
+    "PySide6",
     "qtpy",
     "darkdetect",
     "pyobjc-framework-Cocoa; sys_platform == 'Darwin'",
@@ -74,14 +76,18 @@ raw-options = { version_scheme = "release-branch-semver" }
 [tool.black]
 line-length = 88
 # All supported versions
-target-version = ["py39", "py310", "py311", "py312"]
+target-version = ["py311", "py312"]
 
 [tool.ruff]
 line-length = 88
 # Minimal supported version
-target-version = "py39"
+target-version = "py311"
+
+[tool.ruff.lint]
+# Keep the rules Ruff selected by default before 0.17
+select = ["E4", "E7", "E9", "F"]
 
 # For type checking
 [tool.pyright.defineConstant]
-PYQT5 = true
-PYSIDE2 = false
+PYQT5 = false
+PYSIDE6 = true
