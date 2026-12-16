@@ -819,11 +819,11 @@ def get_palette(theme):
 
 
 def _get_auto_theme():
-    system_theme = darkdetect.theme().lower()
+    system_theme = darkdetect.theme()
     if system_theme is None:
         logger().info("System theme detection failed. Using light theme.")
         system_theme = "light"
-    return system_theme
+    return system_theme.lower()
 
 
 def set_app_theme():

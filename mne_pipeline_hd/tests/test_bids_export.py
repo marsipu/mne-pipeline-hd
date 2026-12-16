@@ -1,7 +1,7 @@
 """Exercise BIDS dialog wiring without downloading sample data."""
 
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import partial
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -219,7 +219,7 @@ def test_session_inference_selection_updates_correct_row(qtbot, monkeypatch, tmp
 
     def read_info(path):
         calls.append(path.parent.name)
-        return {"dig": None, "meas_date": datetime(2020, 1, 1, tzinfo=timezone.utc)}
+        return {"dig": None, "meas_date": datetime(2020, 1, 1, tzinfo=UTC)}
 
     monkeypatch.setattr("mne_pipeline_hd.gui.bids_export.mne.io.read_info", read_info)
     qtbot.mouseClick(dialog.infer_sessions_button, Qt.LeftButton)
@@ -310,7 +310,7 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
     def read_info(path):
         calls.append(path)
         day = 2 if path.parent.name == names[2] else 1
-        return {"dig": None, "meas_date": datetime(2020, 1, day, tzinfo=timezone.utc)}
+        return {"dig": None, "meas_date": datetime(2020, 1, day, tzinfo=UTC)}
 
     monkeypatch.setattr("mne_pipeline_hd.gui.bids_export.mne.io.read_info", read_info)
     dialog.filename_pattern.setText("{subject}_{task}_{run}")

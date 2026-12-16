@@ -775,9 +775,8 @@ class AddFilesModel(BasePandasModel):
             role == Qt.CheckStateRole
             and self._data.columns[index.column()] == "Empty-Room?"
         ):
-            # ToDo: This does not work under PySide6
-            #  since Qt.Checked returns no integer (only Qt.Checked.value)
-            if value == Qt.Checked:
+            # Views pass an integer, which PySide6 doesn't equate with Qt.Checked
+            if value in [Qt.Checked, 2]:
                 self._data.iloc[index.row(), index.column()] = 1
             else:
                 self._data.iloc[index.row(), index.column()] = 0
