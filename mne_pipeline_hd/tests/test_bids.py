@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from mne_bids import BIDSPath, read_raw_bids
+from mne_nodes.backend.coregistration import find_trans
 
 from mne_pipeline_hd.pipeline.bids import (
     BIDSRecording,
@@ -221,11 +222,17 @@ def test_complete_export(bids_project, tmp_path, anonymize):
         assert (fs / "mri" / "T1.mgz").is_file()
         assert (fs / "surf" / "lh.white").read_text() == "native surface"
         assert not (fs / "bem").exists()
-    transforms = list(
-        (destination / "derivatives" / "mne-pipeline-hd").rglob("*-trans.fif")
-    )
-    assert len(transforms) == 1
-    assert transforms[0].name == "sub-001_ses-01_task-task_run-01-trans.fif"
+    trans_root = destination / "derivatives" / "mne-nodes"
+    transforms = list(destination.rglob("*trans.fif"))
+    assert transforms == [
+        trans_root / "sub-001/ses-01/meg/sub-001_ses-01_task-task_run-01_trans.fif"
+    ]
+    assert find_trans(first, trans_root) == transforms[0]
+    assert find_trans(second, trans_root) is None
+    description = json.loads((trans_root / "dataset_description.json").read_text())
+    assert description["DatasetType"] == "derivative"
+    assert description["GeneratedBy"] == [{"Name": "mne-pipeline-hd"}]
+    assert description["DatasetLinks"] == {"raw": "../.."}
     np.testing.assert_array_equal(
         mne.read_trans(transforms[0])["trans"],
         mne.read_trans(source / "original-mri-name-trans.fif")["trans"],
@@ -605,7 +612,7 @@ def test_shared_template_export(bids_project, tmp_path, mri_name):
     assert not list(destination.glob("sub-*/anat/*T1w*"))
     assert not (destination / "sub-fsaverage").exists()
     assert len(list(destination.rglob("*_meg.fif"))) == 2
-    assert len(list(destination.rglob("*-trans.fif"))) == 2
+    assert len(list(destination.rglob("*_trans.fif"))) == 2
     assert len(list((destination / "derivatives" / "freesurfer").glob("tpl-*"))) == 1
 
 
@@ -723,6 +730,49 @@ def test_existing_dataset_unchanged_on_failure(bids_project, tmp_path, failure):
             project, destination, overwrite=True, delete_other_files=True
         )
     assert contents() == before
+
+
+@pytest.mark.parametrize("delete_other_files", [False, True])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_transforms_in_existing_mne_nodes_derivatives(
+    bids_project, tmp_path, overwrite, delete_other_files
+):
+    project = bids_project
+    project.all_meeg = ["eeg"]
+    project.meeg_to_fsmri = {"eeg": "mri"}
+    _raw(project, "eeg", kind="eeg")
+    source = Path(project.data_path) / "eeg" / "mri-trans.fif"
+    mne.write_trans(source, mne.transforms.Transform("head", "mri"))
+    destination = tmp_path / "bids"
+
+    def export(**kwargs):
+        recordings = [BIDSRecording("eeg", "001", "rest", "01")]
+        export_project_bids(
+            project, destination, recordings, {}, selected_only=True, **kwargs
+        )
+
+    export()
+    root = destination / "derivatives" / "mne-nodes"
+    recording = BIDSPath(
+        root=destination, subject="001", session="01", task="rest", datatype="eeg"
+    )
+    trans = find_trans(recording, root)
+    # EEG is converted, but the transform is still a FIF file.
+    assert trans == root / "sub-001/ses-01/eeg/sub-001_ses-01_task-rest_trans.fif"
+    # MNE-Nodes describes its derivatives and may have changed the coregistration.
+    description = root / "dataset_description.json"
+    description.write_text('{"Name": "MNE-Nodes results"}')
+    changed = np.eye(4)
+    changed[0, 3] = 0.01
+    mne.write_trans(
+        trans, mne.transforms.Transform("head", "mri", changed), overwrite=True
+    )
+    export(overwrite=overwrite, delete_other_files=delete_other_files)
+    assert json.loads(description.read_text()) == {"Name": "MNE-Nodes results"}
+    np.testing.assert_allclose(
+        mne.read_trans(find_trans(recording, root))["trans"],
+        np.eye(4) if overwrite else changed,
+    )
 
 
 @pytest.mark.parametrize("copy_watershed", [False, True])

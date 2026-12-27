@@ -218,8 +218,12 @@ The export includes:
   folder name, e.g. ``sub-001_inner_skull_surface``. Segmentations without this
   folder are exported without it and a warning is logged.
 * Existing recording-specific ``*-trans.fif`` files in
-  ``derivatives/mne-pipeline-hd`` under their BIDS subject/session/task/run names.
+  ``derivatives/mne-nodes``, where MNE-Nodes finds them automatically, for example
+  ``sub-001/ses-01/meg/sub-001_ses-01_task-rest_run-01_trans.fif``.
   These remain native MNE transforms, not a standardized BIDS transform format.
+  In an existing dataset, **Overwrite existing files** also replaces transforms saved
+  by MNE-Nodes for the same recordings. The ``dataset_description.json`` of an
+  existing ``derivatives/mne-nodes`` folder is always kept.
 
 No epochs, evokeds, ICA, filtered recordings, covariance matrices, forward/inverse
 solutions, plots or other pipeline derivatives are copied. Missing optional

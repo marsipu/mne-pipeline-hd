@@ -299,6 +299,22 @@ def _description(root, name, derivative=False, metadata=None):
     )
 
 
+def _transforms_description(trans_root, destination):
+    """Describe the derivatives folder of MNE-Nodes, keeping its own description."""
+    trans_root.mkdir(parents=True)
+    path = trans_root / "dataset_description.json"
+    existing = destination / "derivatives" / trans_root.name / path.name
+    if existing.is_file():
+        shutil.copy2(existing, path)
+        return
+    _description(trans_root, "Head-MRI transforms", derivative=True)
+    description = json.loads(path.read_text(encoding="utf-8"))
+    description["GeneratedBy"] = [{"Name": "mne-pipeline-hd"}]
+    # MNE-Nodes refers to the raw dataset by this name and keeps this description.
+    description["DatasetLinks"] = {"raw": "../.."}
+    path.write_text(json.dumps(description, indent=4) + "\n", encoding="utf-8")
+
+
 def _check_destination(destination):
     """Accept only new, empty or existing BIDS directories."""
     if not destination.exists():
@@ -618,7 +634,7 @@ def export_project_bids(
                 )
                 events = mne.read_events(events_path) if events_path.is_file() else None
                 raw = raws[recording.name]
-                write_raw_bids(
+                raw_path = write_raw_bids(
                     raw,
                     path,
                     events=events,
@@ -627,7 +643,7 @@ def export_project_bids(
                     anonymize=anonymization,
                 )
                 if recording.name in trans_paths:
-                    transforms.append((path, trans_paths[recording.name]))
+                    transforms.append((raw_path, trans_paths[recording.name]))
                 progress(f"Exported recording: {recording.name}", advance=True)
             fs_root = root / "derivatives" / "freesurfer"
             for mri, subject in mri_subjects.items():
@@ -675,14 +691,25 @@ def export_project_bids(
                     fs_root, "Native FreeSurfer reconstructions", derivative=True
                 )
             if transforms:
-                trans_root = root / "derivatives" / "mne-pipeline-hd"
-                _description(trans_root, "Head-MRI transforms", derivative=True)
+                # The default derivatives folder of MNE-Nodes and the path used by
+                # mne_nodes.backend.coregistration.trans_path
+                trans_root = root / "derivatives" / "mne-nodes"
+                _transforms_description(trans_root, destination)
                 for path, source in transforms:
                     progress(f"Copying head-MRI transform: {path.basename}")
-                    target = path.copy().update(root=trans_root, check=False)
-                    directory = target.directory
-                    directory.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, directory / f"{target.basename}-trans.fif")
+                    target = (
+                        path.copy()
+                        .update(
+                            root=trans_root,
+                            suffix="trans",
+                            extension=".fif",
+                            split=None,
+                            check=False,
+                        )
+                        .fpath
+                    )
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
                     progress(f"Copied transform: {path.basename}", advance=True)
             progress("Finalizing BIDS dataset...")
             _publish(
