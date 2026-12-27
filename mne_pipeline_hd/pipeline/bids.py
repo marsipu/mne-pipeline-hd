@@ -1,6 +1,7 @@
 """Export original project data and selected native derivatives to BIDS."""
 
 import json
+import os
 import re
 import shutil
 from collections import Counter
@@ -32,7 +33,8 @@ from mne_nodes.backend.bids_mapping import (
 
 from mne_pipeline_hd.pipeline.pipeline_utils import logger, type_json_hook
 
-# Exclude bem/ and other pipeline-generated source models and inverse solutions.
+# Exclude pipeline-generated source models and inverse solutions. From bem/, only the
+# watershed surfaces can be included optionally.
 FREESURFER_DIRECTORIES = ("mri", "surf", "label", "stats", "scripts")
 
 DATASET_DESCRIPTION_FIELDS = {
@@ -297,6 +299,124 @@ def _description(root, name, derivative=False, metadata=None):
     )
 
 
+def _check_destination(destination):
+    """Accept only new, empty or existing BIDS directories."""
+    if not destination.exists():
+        return
+    if not destination.is_dir() or (
+        any(destination.iterdir())
+        and not (destination / "dataset_description.json").is_file()
+    ):
+        raise FileExistsError(
+            "The BIDS destination must be a new or empty directory or an existing "
+            "BIDS dataset containing a dataset_description.json."
+        )
+
+
+def _relative_files(root):
+    """List all files below root without following linked directories."""
+    return [
+        (Path(directory) / name).relative_to(root)
+        for directory, _, names in os.walk(root)
+        for name in names
+    ]
+
+
+def _table_key(path):
+    """Return the key column of tables shared by several recordings."""
+    if path == Path("participants.tsv"):
+        return "participant_id"
+    if path.name.endswith("_scans.tsv"):
+        return "filename"
+    return None
+
+
+def _read_table(path, key):
+    header, *lines = path.read_text(encoding="utf-8-sig").rstrip("\n").split("\n")
+    columns = header.split("\t")
+    if key not in columns:
+        raise ValueError(f"Column {key} is missing in {path}")
+    rows = [dict(zip(columns, line.split("\t"))) for line in lines if line.strip()]
+    return columns, {row[key]: row for row in rows if key in row}
+
+
+def _merge_table(existing, new, key, *, overwrite, delete_other_files):
+    """Merge existing rows into the new table, so that no kept data gets unlisted."""
+    old_columns, old_rows = _read_table(existing, key)
+    new_columns, new_rows = _read_table(new, key)
+    columns = list(dict.fromkeys(old_columns + new_columns))
+    names = [name for name in old_rows if name in new_rows or not delete_other_files]
+    names += [name for name in new_rows if name not in old_rows]
+    lines = ["\t".join(columns)]
+    for name in names:
+        old, updated = old_rows.get(name, {}), new_rows.get(name, {})
+        row = {**old, **updated} if overwrite else {**updated, **old}
+        lines.append("\t".join(row.get(column, "n/a") for column in columns))
+    new.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
+def _publish(root, destination, *, overwrite, delete_other_files):
+    """Move the complete export from root to a new or existing destination."""
+    # Recheck at publication time, the export may have taken a long time.
+    _check_destination(destination)
+    if not destination.exists() or not any(destination.iterdir()):
+        if destination.exists():
+            destination.rmdir()
+        root.replace(destination)
+        return
+    files = _relative_files(root)
+    # Merge before touching the destination, so that invalid tables change nothing.
+    tables = set()
+    for path in files:
+        key = _table_key(path)
+        if key is not None and (destination / path).is_file():
+            _merge_table(
+                destination / path,
+                root / path,
+                key,
+                overwrite=overwrite,
+                delete_other_files=delete_other_files,
+            )
+            tables.add(path)
+    if delete_other_files:
+        # Delete before writing: names may differ only in case on some file systems.
+        written = {os.path.normcase(path) for path in files}
+        for path in _relative_files(destination):
+            # Keep hidden top-level entries like .git, .datalad or .bidsignore
+            if path.parts[0].startswith(".") or os.path.normcase(path) in written:
+                continue
+            (destination / path).unlink()
+            logger().info(f"Deleted file not included in BIDS export: {path}")
+            for parent in (destination / path).parents:
+                if parent == destination or any(parent.iterdir()):
+                    break
+                parent.rmdir()
+    for path in files:
+        target = destination / path
+        # lexists also protects unavailable git-annex links
+        if os.path.lexists(target) and not overwrite and path not in tables:
+            logger().info(f"Kept existing file: {path}")
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        (root / path).replace(target)
+
+
+def _copy_watershed(source, target):
+    """Copy watershed surfaces, renaming their FreeSurfer subject prefix."""
+    watershed = source / "bem" / "watershed"
+    if not watershed.is_dir():
+        logger().warning(f"No watershed BEM found for {source.name}, skipping.")
+        return
+    copied = target / "bem" / "watershed"
+    shutil.copytree(watershed, copied)
+    prefix = f"{source.name}_"
+    for path in list(copied.iterdir()):
+        if path.name.startswith(prefix):
+            path.rename(
+                path.with_name(f"{target.name}_{path.name.removeprefix(prefix)}")
+            )
+
+
 def export_project_bids(
     project,
     destination,
@@ -308,13 +428,22 @@ def export_project_bids(
     dataset_description=None,
     selected_only=False,
     shared_mris=(),
+    overwrite=False,
+    delete_other_files=False,
+    copy_watershed=False,
 ):
-    """Copy a complete project into a new or empty BIDS directory.
+    """Copy a complete project into a new, empty or existing BIDS directory.
 
     Events come from the active parameter preset. Only FreeSurfer reconstruction
     directories and existing head/MRI transforms are included as derivatives.
     Anonymization applies to electrophysiology metadata, not MRI/FreeSurfer files.
-    The destination is published only after the entire export has succeeded.
+    The destination is changed only after the entire export has been prepared.
+
+    In an existing BIDS dataset, files which are also part of this export are kept
+    unless ``overwrite`` is True. Files which are not part of this export are kept
+    unless ``delete_other_files`` is True. Rows of participants.tsv and scans.tsv are
+    merged accordingly. ``copy_watershed`` adds ``bem/watershed`` to the FreeSurfer
+    derivatives where available.
     """
     if worker_signals is not None:
         worker_signals.pgbar_text.emit("Validating BIDS export...")
@@ -339,10 +468,13 @@ def export_project_bids(
             raise ValueError(
                 "Export outside the project and FreeSurfer source folders."
             )
-    if destination.exists() and (
-        not destination.is_dir() or any(destination.iterdir())
-    ):
-        raise FileExistsError("The BIDS destination must be a new or empty directory.")
+        # Source files could otherwise be overwritten or deleted.
+        if destination in Path(source).resolve().parents:
+            raise ValueError(
+                "The BIDS destination must not contain the project or FreeSurfer "
+                "source folders."
+            )
+    _check_destination(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     empty_names = list(
         dict.fromkeys(
@@ -516,6 +648,9 @@ def export_project_bids(
                     raise ValueError(
                         f"No FreeSurfer reconstruction files found in {source}"
                     )
+                if copy_watershed:
+                    progress(f"Copying watershed BEM: {mri}")
+                    _copy_watershed(source, target)
                 t1 = source / "mri" / "T1.mgz"
                 if t1.is_file() and mri not in shared_mris:
                     session = next(
@@ -550,10 +685,12 @@ def export_project_bids(
                     shutil.copy2(source, directory / f"{target.basename}-trans.fif")
                     progress(f"Copied transform: {path.basename}", advance=True)
             progress("Finalizing BIDS dataset...")
-            # Recheck at publication time; never merge with an existing dataset.
-            if destination.exists():
-                destination.rmdir()
-            root.replace(destination)
+            _publish(
+                root,
+                destination,
+                overwrite=overwrite,
+                delete_other_files=delete_other_files,
+            )
     progress("BIDS export complete.", advance=True)
     logger().info(f"BIDS export complete: {destination}")
     return destination

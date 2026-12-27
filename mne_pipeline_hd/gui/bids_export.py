@@ -212,12 +212,35 @@ class BIDSExportDialog(QDialog):
 
         destination_layout = QHBoxLayout()
         self.destination = QLineEdit()
-        self.destination.setPlaceholderText("New or empty BIDS destination directory")
+        self.destination.setPlaceholderText(
+            "New, empty or existing BIDS destination directory"
+        )
         destination_layout.addWidget(self.destination)
         browse = QPushButton("Browse")
         browse.clicked.connect(self._browse)
         destination_layout.addWidget(browse)
         layout.addLayout(destination_layout)
+        self.overwrite = QCheckBox("Overwrite existing files")
+        self.overwrite.setToolTip(
+            "Replace files in an existing dataset that are also part of this export. "
+            "If unchecked, they are kept and only missing files are added."
+        )
+        layout.addWidget(self.overwrite)
+        self.delete_other_files = QCheckBox("Delete files not part of this export")
+        self.delete_other_files.setToolTip(
+            "Permanently delete files in an existing dataset that this export would "
+            "not write, including other derivatives and unselected items. "
+            "Hidden top-level entries such as .git are kept."
+        )
+        layout.addWidget(self.delete_other_files)
+        self.copy_watershed = QCheckBox(
+            "Copy watershed BEM with FreeSurfer segmentations"
+        )
+        self.copy_watershed.setToolTip(
+            "Include the bem/watershed folder of each exported segmentation, "
+            "if available."
+        )
+        layout.addWidget(self.copy_watershed)
 
         self.description_button = QPushButton("Dataset description...")
         self.description_button.clicked.connect(self._edit_description)
@@ -248,7 +271,7 @@ class BIDSExportDialog(QDialog):
         self.dataset_description = self.description_dialog.metadata()
 
     def _browse(self):
-        destination = compat.getexistingdirectory(self, "Choose empty BIDS directory")
+        destination = compat.getexistingdirectory(self, "Choose BIDS directory")
         if destination:
             self.destination.setText(destination)
 
@@ -390,6 +413,20 @@ class BIDSExportDialog(QDialog):
             f"Session inference complete for {len(result)} recordings. Review labels before export."
         )
 
+    def _confirm_deletion(self, destination):
+        if not destination.is_dir() or not any(destination.iterdir()):
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Delete other files?",
+            f"All files in {destination} that are not part of this export will be "
+            "permanently deleted, including other derivatives and unselected "
+            "recordings or MRIs. Continue?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return answer == QMessageBox.Yes
+
     def _export(self):
         destination = self.destination.text().strip()
         if not destination:
@@ -410,6 +447,10 @@ class BIDSExportDialog(QDialog):
         except ValueError as error:
             QMessageBox.warning(self, "Invalid BIDS labels", str(error))
             return
+        if self.delete_other_files.isChecked() and not self._confirm_deletion(
+            Path(destination).expanduser()
+        ):
+            return
         self.export_button.setEnabled(False)
         self.worker_dialog = WorkerDialog(
             self,
@@ -421,6 +462,9 @@ class BIDSExportDialog(QDialog):
             dataset_description=dict(self.dataset_description),
             selected_only=self.selected_only.isChecked(),
             shared_mris=self._shared_mris(),
+            overwrite=self.overwrite.isChecked(),
+            delete_other_files=self.delete_other_files.isChecked(),
+            copy_watershed=self.copy_watershed.isChecked(),
             title="Exporting project to BIDS",
             show_console=True,
             return_exception=True,

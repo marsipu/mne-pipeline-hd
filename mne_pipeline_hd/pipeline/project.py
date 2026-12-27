@@ -208,6 +208,9 @@ class Project:
         dataset_description=None,
         selected_only=False,
         shared_mris=(),
+        overwrite=False,
+        delete_other_files=False,
+        copy_watershed=False,
     ):
         """Export original data, FreeSurfer reconstructions and transforms to BIDS."""
         from mne_pipeline_hd.pipeline.bids import export_project_bids
@@ -222,6 +225,9 @@ class Project:
             dataset_description=dataset_description,
             selected_only=selected_only,
             shared_mris=shared_mris,
+            overwrite=overwrite,
+            delete_other_files=delete_other_files,
+            copy_watershed=copy_watershed,
         )
 
     def load_lists(self):

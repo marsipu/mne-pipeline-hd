@@ -200,14 +200,62 @@ def test_export_selection_forwarded(qtbot, monkeypatch, tmp_path):
     captured = []
     monkeypatch.setattr(
         "mne_pipeline_hd.gui.bids_export.WorkerDialog",
-        lambda *args, **kwargs: captured.append(kwargs)
-        or SimpleNamespace(thread_finished=SimpleNamespace(connect=lambda slot: None)),
+        lambda *args, **kwargs: (
+            captured.append(kwargs)
+            or SimpleNamespace(
+                thread_finished=SimpleNamespace(connect=lambda slot: None)
+            )
+        ),
     )
     dialog.project.export_bids = lambda **kwargs: None
     qtbot.mouseClick(dialog.export_button, Qt.LeftButton)
     assert captured[0]["selected_only"] is True
     assert [recording.name for recording in captured[0]["recordings"]] == ["first"]
     assert captured[0]["mri_subjects"] == {}
+
+
+def test_existing_dataset_options_forwarded(qtbot, monkeypatch, tmp_path):
+    _parent, dialog = _dialog(qtbot)
+    destination = tmp_path / "bids"
+    dialog.destination.setText(str(destination))
+    captured, questions = [], []
+    answer = QMessageBox.No
+    monkeypatch.setattr(
+        "mne_pipeline_hd.gui.bids_export.WorkerDialog",
+        lambda *args, **kwargs: (
+            captured.append(kwargs)
+            or SimpleNamespace(
+                thread_finished=SimpleNamespace(connect=lambda slot: None)
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args: questions.append(args[2]) or answer
+    )
+    dialog.project.export_bids = lambda **kwargs: None
+    options = ("overwrite", "delete_other_files", "copy_watershed")
+
+    def export():
+        dialog.export_button.setEnabled(True)
+        qtbot.mouseClick(dialog.export_button, Qt.LeftButton)
+
+    export()
+    assert [captured[-1][option] for option in options] == [False] * 3
+    for option in options:
+        getattr(dialog, option).setChecked(True)
+    # Nothing can be deleted in a new directory
+    export()
+    assert [captured[-1][option] for option in options] == [True] * 3
+    assert questions == []
+    destination.mkdir()
+    (destination / "dataset_description.json").write_text("{}")
+    export()
+    assert str(destination) in questions[0]
+    assert len(captured) == 2
+    assert dialog.export_button.isEnabled()
+    answer = QMessageBox.Yes
+    export()
+    assert len(captured) == 3
 
 
 def test_session_inference_selection_updates_correct_row(qtbot, monkeypatch, tmp_path):
@@ -337,8 +385,9 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
         assert not dialog.recordings.isEnabled()
         assert not dialog.infer_sessions_button.isEnabled()
         qtbot.waitUntil(
-            lambda: "Reading metadata"
-            in dialog.session_worker_dialog.progress_label.text()
+            lambda: (
+                "Reading metadata" in dialog.session_worker_dialog.progress_label.text()
+            )
         )
     finally:
         release.set()
@@ -527,6 +576,9 @@ def test_project_export_api(monkeypatch, tmp_path):
                 "dataset_description": None,
                 "selected_only": False,
                 "shared_mris": (),
+                "overwrite": False,
+                "delete_other_files": False,
+                "copy_watershed": False,
             },
         )
     ]

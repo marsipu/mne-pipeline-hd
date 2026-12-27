@@ -2,15 +2,45 @@ Exporting a project to BIDS
 ==========================
 
 Choose **Export > Export project to BIDS** to copy a project using MNE-BIDS.
-The source project is not modified. Select a new or empty destination directory;
-existing datasets are never overwritten or merged. The destination is published
-only after the complete export succeeds.
+The source project is not modified. Select a new or empty destination directory,
+or an existing BIDS dataset (see `Exporting into an existing dataset`_). The
+destination is changed only after the complete export has been prepared.
 
 The export WorkerDialog shows stage-based progress for reading recording
 metadata, session/coordinate preparation, empty-room and participant recordings,
 FreeSurfer reconstructions, transforms and final publication. Large individual
 recordings or FreeSurfer directories can take time without advancing the bar;
 progress counts completed work items, not bytes or estimated time.
+
+Exporting into an existing dataset
+----------------------------------
+
+A destination that is not empty must contain a ``dataset_description.json``, and must
+not contain the project or FreeSurfer source folders. Two independent options, both
+off by default, control what happens to the files already in it:
+
+* **Overwrite existing files** replaces files that are also part of this export.
+  Otherwise they are kept and only missing files are added. This includes
+  ``README`` and ``dataset_description.json``, so changed dataset-description
+  entries only take effect with this option.
+* **Delete files not part of this export** permanently deletes all files this
+  export would not write, after a confirmation. This includes derivatives from other
+  software, and recordings or MRIs that are not selected when exporting only checked
+  rows. Hidden top-level entries such as ``.git`` or ``.bidsignore`` are kept, and
+  linked directories are not followed. Otherwise all these files are kept.
+
+``participants.tsv`` and ``*_scans.tsv`` are always merged row by row, so that they
+list both kept and newly exported data. For entries in both tables the new values are
+used only when overwriting; additional columns are preserved. Entries that are not
+part of this export are removed only when deleting other files.
+
+The complete export is prepared before any existing file is changed, so a failed
+export leaves the existing dataset unchanged. An error while the prepared files are
+moved into the dataset (for example a file opened by another program) can leave it
+partially updated; repeat the export in this case. When labels were changed since the
+last export, files with the previous labels remain unless other files are deleted.
+Anonymization determines its date shift for each export, so relative timing between
+kept and newly exported recordings may not be preserved.
 
 Dataset description
 -------------------
@@ -182,6 +212,11 @@ The export includes:
   directories in ``derivatives/freesurfer/sub-<label>``. Pipeline source models,
   BEM solutions and other files outside these reconstruction directories are
   excluded.
+* Optionally the ``bem/watershed`` folder of each exported segmentation, with
+  **Copy watershed BEM with FreeSurfer segmentations** (off by default). The original
+  FreeSurfer subject name at the start of the file names is replaced by the exported
+  folder name, e.g. ``sub-001_inner_skull_surface``. Segmentations without this
+  folder are exported without it and a warning is logged.
 * Existing recording-specific ``*-trans.fif`` files in
   ``derivatives/mne-pipeline-hd`` under their BIDS subject/session/task/run names.
   These remain native MNE transforms, not a standardized BIDS transform format.
@@ -208,7 +243,10 @@ Python API
 ----------
 
 ``project.export_bids(destination, recordings=None, mri_subjects=None,
-anonymize=False)`` exports the same data without opening the dialog. Use
+anonymize=False)`` exports the same data without opening the dialog. The keyword
+arguments ``overwrite``, ``delete_other_files`` and ``copy_watershed`` (all ``False``
+by default) correspond to the options described above; there is no confirmation
+before deleting files. Use
 ``default_bids_mapping(project)`` from ``mne_pipeline_hd.pipeline.bids`` to obtain
 editable ``BIDSRecording`` objects and the FreeSurfer-name-to-BIDS-subject mapping.
 

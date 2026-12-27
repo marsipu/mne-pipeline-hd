@@ -609,6 +609,158 @@ def test_shared_template_export(bids_project, tmp_path, mri_name):
     assert len(list((destination / "derivatives" / "freesurfer").glob("tpl-*"))) == 1
 
 
+def _table(path, key):
+    return pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False).set_index(key)
+
+
+@pytest.mark.parametrize("delete_other_files", [False, True])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_export_into_existing_dataset(
+    bids_project, tmp_path, overwrite, delete_other_files
+):
+    project = bids_project
+    project.all_meeg = ["a", "b"]
+    for name in project.all_meeg:
+        _raw(project, name)
+    _mri(project, "mri")
+    destination = tmp_path / "bids"
+
+    def export(recordings, **kwargs):
+        export_project_bids(
+            project,
+            destination,
+            [
+                BIDSRecording(name, subject, "rest", "01", run)
+                for name, subject, run in recordings
+            ],
+            {"mri": "001"},
+            selected_only=True,
+            **kwargs,
+        )
+
+    export([("a", "001", "1"), ("b", "old", "1")])
+    # Simulate edits, extra files and version control in the existing dataset.
+    readme = destination / "README"
+    readme.write_text("edited")
+    surface = destination / "derivatives/freesurfer/sub-001/surf/lh.white"
+    surface.write_text("edited")
+    other = destination / "derivatives" / "other" / "sub-001" / "result.txt"
+    other.parent.mkdir(parents=True)
+    other.write_text("result")
+    hidden = destination / ".git" / "config"
+    hidden.parent.mkdir()
+    hidden.write_text("config")
+    participants = destination / "participants.tsv"
+    table = _table(participants, "participant_id")
+    table["sex"] = "edited"
+    table["group"] = "control"
+    table.to_csv(participants, sep="\t")
+
+    export(
+        [("a", "001", "1"), ("b", "001", "2")],
+        overwrite=overwrite,
+        delete_other_files=delete_other_files,
+    )
+    assert (readme.read_text() == "edited") is not overwrite
+    assert surface.read_text() == ("native surface" if overwrite else "edited")
+    assert hidden.read_text() == "config"
+    # Other files are deleted including their empty directories.
+    assert other.exists() is not delete_other_files
+    assert (destination / "derivatives" / "other").exists() is not delete_other_files
+    assert (destination / "sub-old").exists() is not delete_other_files
+    # New files are always added.
+    meg = destination / "sub-001" / "ses-01" / "meg"
+    assert len(list(meg.glob("*_meg.fif"))) == 2
+    # Tables list exactly the recordings and participants in the dataset.
+    table = _table(participants, "participant_id")
+    assert set(table.index) == {
+        path.name for path in destination.glob("sub-*") if path.is_dir()
+    }
+    assert (table.loc["sub-001", "sex"] == "edited") is not overwrite
+    assert table.loc["sub-001", "group"] == "control"
+    scans = _table(
+        destination / "sub-001" / "ses-01" / "sub-001_ses-01_scans.tsv", "filename"
+    )
+    assert {name for name in scans.index if name.startswith("meg/")} == {
+        f"meg/{path.name}" for path in meg.glob("*_meg.fif")
+    }
+    for run in ("1", "2"):
+        read_raw_bids(
+            BIDSPath(
+                root=destination,
+                subject="001",
+                session="01",
+                task="rest",
+                run=run,
+                datatype="meg",
+            )
+        )
+    assert not list(tmp_path.glob(".bids-export-*"))
+
+
+@pytest.mark.parametrize("failure", ["raw", "table", "source"])
+def test_existing_dataset_unchanged_on_failure(bids_project, tmp_path, failure):
+    project = bids_project
+    project.all_meeg = ["recording"]
+    _raw(project, "recording")
+    destination = tmp_path if failure == "source" else tmp_path / "bids"
+    destination.mkdir(exist_ok=True)
+    (destination / "dataset_description.json").write_text("{}")
+    (destination / "participants.tsv").write_text(
+        "wrong\nvalue\n" if failure == "table" else "participant_id\nsub-old\n"
+    )
+    if failure == "raw":
+        (Path(project.data_path) / "recording" / "recording-raw.fif").unlink()
+
+    def contents():
+        return {
+            path: path.read_bytes() for path in destination.rglob("*") if path.is_file()
+        }
+
+    before = contents()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        export_project_bids(
+            project, destination, overwrite=True, delete_other_files=True
+        )
+    assert contents() == before
+
+
+@pytest.mark.parametrize("copy_watershed", [False, True])
+def test_copy_watershed(bids_project, tmp_path, copy_watershed):
+    project = bids_project
+    for name in ("original", "template", "without"):
+        directory = _mri(project, name)
+        if name != "without":
+            watershed = directory / "bem" / "watershed"
+            watershed.mkdir()
+            (watershed / f"{name}_inner_skull_surface").write_text(name)
+            (watershed / "ws.mgz").write_text("ws")
+    destination = tmp_path / "bids"
+    export_project_bids(
+        project,
+        destination,
+        [],
+        {"original": "001", "template": "average", "without": "002"},
+        shared_mris={"template"},
+        copy_watershed=copy_watershed,
+    )
+    root = destination / "derivatives" / "freesurfer"
+    files = {
+        path.relative_to(root).as_posix() for path in root.glob("*/bem/**/*.*")
+    } | {path.relative_to(root).as_posix() for path in root.glob("*/bem/**/*_surface")}
+    assert files == (
+        {
+            "sub-001/bem/watershed/sub-001_inner_skull_surface",
+            "sub-001/bem/watershed/ws.mgz",
+            "tpl-average/bem/watershed/tpl-average_inner_skull_surface",
+            "tpl-average/bem/watershed/ws.mgz",
+        }
+        if copy_watershed
+        else set()
+    )
+    assert (root / "sub-002" / "surf").is_dir()
+
+
 def test_unassigned_fsaverage_mapping(bids_project):
     bids_project.all_fsmri = ["fsaverage"]
     recordings, mris = default_bids_mapping(bids_project, shared_mris={"fsaverage"})
