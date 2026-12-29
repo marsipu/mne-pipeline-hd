@@ -172,6 +172,12 @@ def test_selection_mapping(qtbot):
     recordings, mris = dialog._mapping(selected=True)
     assert [recording.name for recording in recordings] == ["first"]
     assert mris == {}
+    # Select all recordings, but no MRIs.
+    qtbot.mouseClick(dialog.select_buttons[0], Qt.LeftButton)
+    qtbot.mouseClick(dialog.select_buttons[3], Qt.LeftButton)
+    recordings, mris = dialog._mapping(selected=True)
+    assert len(recordings) == 2
+    assert mris == {}
 
 
 def test_shared_template_dialog(qtbot):

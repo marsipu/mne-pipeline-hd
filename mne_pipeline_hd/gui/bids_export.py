@@ -19,6 +19,9 @@ from qtpy.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -38,6 +41,25 @@ from mne_pipeline_hd.pipeline.bids import (
     infer_bids_sessions,
     validate_bids_mapping,
 )
+
+
+class CheckBoxDelegate(QStyledItemDelegate):
+    """Outline checkboxes, which are hardly visible in tables when unchecked."""
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        if index.data(Qt.CheckStateRole) is None:
+            return
+        option = QStyleOptionViewItem(option)
+        self.initStyleOption(option, index)
+        rect = option.widget.style().subElementRect(
+            QStyle.SE_ItemViewItemCheckIndicator, option, option.widget
+        )
+        painter.save()
+        painter.setPen(option.palette.text().color())
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(rect.adjusted(0, 0, -1, -1))
+        painter.restore()
 
 
 class DatasetDescriptionDialog(QDialog):
@@ -147,6 +169,7 @@ class BIDSExportDialog(QDialog):
         self.pattern_status.setWordWrap(True)
         self.pattern_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         layout.addWidget(self.pattern_status)
+        self.select_buttons = []
         self.tables = QSplitter(Qt.Horizontal)
         recordings_panel = QWidget(self)
         recordings_layout = QVBoxLayout(recordings_panel)
@@ -174,6 +197,8 @@ class BIDSExportDialog(QDialog):
                     item.setCheckState(Qt.Checked)
                 self.recordings.setItem(row, column, item)
         self.recordings.resizeColumnsToContents()
+        self.recordings.setItemDelegate(CheckBoxDelegate(self.recordings))
+        recordings_layout.addLayout(self._select_buttons(self.recordings))
         recordings_layout.addWidget(self.recordings)
         self.tables.addWidget(recordings_panel)
         mri_panel = QWidget(self)
@@ -204,6 +229,8 @@ class BIDSExportDialog(QDialog):
             )
             self.mris.setItem(row, 2, shared_item)
         self.mris.resizeColumnsToContents()
+        self.mris.setItemDelegate(CheckBoxDelegate(self.mris))
+        mri_layout.addLayout(self._select_buttons(self.mris))
         mri_layout.addWidget(self.mris)
         self.tables.addWidget(mri_panel)
         self.tables.setStretchFactor(0, 2)
@@ -260,6 +287,23 @@ class BIDSExportDialog(QDialog):
         self.export_button.clicked.connect(self._export)
         layout.addWidget(self.export_button)
         self.open()
+
+    def _select_buttons(self, table):
+        """Create buttons to check or uncheck all rows of a table."""
+
+        def select(state):
+            for row in range(table.rowCount()):
+                table.item(row, 0).setCheckState(state)
+
+        layout = QHBoxLayout()
+        for text, state in (("Select all", Qt.Checked), ("Select none", Qt.Unchecked)):
+            button = QPushButton(text)
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda _checked=False, state=state: select(state))
+            layout.addWidget(button)
+            self.select_buttons.append(button)
+        layout.addStretch()
+        return layout
 
     def _edit_description(self):
         self.description_dialog = DatasetDescriptionDialog(
@@ -418,6 +462,7 @@ class BIDSExportDialog(QDialog):
             self.apply_pattern_button,
             self.infer_sessions_button,
             self.export_button,
+            *self.select_buttons,
         ):
             widget.setEnabled(enabled)
 

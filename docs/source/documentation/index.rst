@@ -179,7 +179,8 @@ Exported data
 -------------
 
 By default the entire project is exported. Uncheck recordings or FreeSurfer subjects
-in the first column of the tables to exclude them.
+in the first column of the tables to exclude them. **Select all** and **Select none**
+above each table change all of its rows.
 Recording and FreeSurfer selections are independent: selecting a recording does
 not force its MRI to be exported. Included MRIs must still have consistent BIDS
 subject labels. If any recording is excluded, only empty-room recordings assigned to
