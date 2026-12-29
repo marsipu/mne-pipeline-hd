@@ -10,7 +10,7 @@ import nibabel as nib
 import numpy as np
 import pandas as pd
 import pytest
-from mne_bids import BIDSPath, read_raw_bids
+from mne_bids import BIDSPath, read_raw_bids, write_raw_bids
 from mne_nodes.backend.coregistration import find_trans
 
 from mne_pipeline_hd.pipeline.bids import (
@@ -717,6 +717,94 @@ def test_export_into_existing_dataset(
             )
         )
     assert not list(tmp_path.glob(".bids-export-*"))
+
+
+@pytest.mark.parametrize("anonymize", [False, True])
+def test_existing_recordings_not_copied_again(
+    bids_project, tmp_path, monkeypatch, anonymize
+):
+    project = bids_project
+    project.all_meeg = ["meg", "eeg", "removed"]
+    project.all_erm = ["empty"]
+    project.meeg_to_erm = {"meg": "empty"}
+    project.meeg_to_fsmri = {"meg": "mri", "eeg": "mri"}
+    for name in ("meg", "removed", "empty"):
+        _raw(project, name)
+    _raw(project, "eeg", kind="eeg")
+    data_path = Path(project.data_path)
+    mne.write_events(data_path / "meg/meg_Default-eve.fif", np.array([[10, 0, 1]]))
+    for name in ("meg", "eeg"):
+        mne.write_trans(
+            data_path / name / "mri-trans.fif", mne.transforms.Transform("head", "mri")
+        )
+    _mri(project, "mri")
+    destination = tmp_path / "bids"
+    written = []
+
+    def write(raw, path, **kwargs):
+        written.append(Path(raw.filenames[0]).parent.name)
+        return write_raw_bids(raw, path, **kwargs)
+
+    monkeypatch.setattr("mne_pipeline_hd.pipeline.bids.write_raw_bids", write)
+
+    def export(names, mris, **kwargs):
+        written.clear()
+        # The run of a recording must not be mistaken for one without a run.
+        labels = {"meg": ("rest", ""), "eeg": ("eeg", ""), "removed": ("rest", "1")}
+        export_project_bids(
+            project,
+            destination,
+            [
+                BIDSRecording(name, "001", labels[name][0], "01", labels[name][1])
+                for name in names
+            ],
+            mris,
+            selected_only=True,
+            anonymize=anonymize,
+            **kwargs,
+        )
+
+    def contents():
+        return {
+            # Merged tables always have Unix line endings.
+            path.relative_to(destination)
+            .as_posix(): path.read_bytes()
+            .replace(b"\r\n", b"\n")
+            for path in destination.rglob("*")
+            if path.is_file()
+        }
+
+    export(["meg", "eeg", "removed"], {"mri": "001"})
+    assert sorted(written) == ["eeg", "empty", "meg", "removed"]
+    before = contents()
+    export(["meg", "eeg", "removed"], {"mri": "001"}, delete_other_files=True)
+    assert written == []
+    assert contents() == before
+
+    export(["meg", "eeg"], {}, delete_other_files=True)
+    assert written == []
+    after = contents()
+    scans = "sub-001/ses-01/sub-001_ses-01_scans.tsv"
+    assert set(after) == {
+        name
+        for name in before
+        if "freesurfer" not in name and "T1w" not in name and "run-1" not in name
+    }
+    assert all(after[name] == before[name] for name in after if name != scans)
+    assert set(_table(destination / scans, "filename").index) == {
+        name.removeprefix("sub-001/ses-01/")
+        for name in after
+        if name.startswith("sub-001") and name.endswith(("_meg.fif", ".vhdr"))
+    }
+
+    # Missing files are added again.
+    (events,) = destination.rglob("*_task-rest_*events.tsv")
+    events.unlink()
+    export(["meg", "eeg"], {})
+    assert written == ["empty", "meg"]
+    assert contents() == after
+    export(["meg", "eeg"], {}, overwrite=True)
+    assert len(written) == 3
 
 
 @pytest.mark.parametrize("failure", ["raw", "table", "source"])

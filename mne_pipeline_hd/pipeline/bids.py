@@ -7,6 +7,7 @@ import shutil
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -357,12 +358,92 @@ def _read_table(path, key):
     return columns, {row[key]: row for row in rows if key in row}
 
 
-def _merge_table(existing, new, key, *, overwrite, delete_other_files):
+def _exported_files(destination, path, raw, has_events):
+    """Find a recording which is completely exported to the destination already.
+
+    Returns its BIDS path and its relative files, including those shared with other
+    recordings of the session, or None if any file or table row is missing.
+    """
+    stem = path.basename
+    session = f"sub-{path.subject}" + (f"_ses-{path.session}" if path.session else "")
+    folder = Path(*session.split("_"))
+    scans = folder / f"{session}_scans.tsv"
+    participants = Path("participants.tsv")
+    if not all((destination / table).is_file() for table in (scans, participants)):
+        return None
+    acquisition = f"_acq-{path.acquisition}" if path.acquisition else ""
+    for datatype, extensions in (
+        ("meg", (".fif",)),
+        ("eeg", (".vhdr", ".vmrk", ".eeg")),
+        ("ieeg", (".vhdr", ".vmrk", ".eeg")),
+    ):
+        directory = destination / folder / datatype
+        if not directory.is_dir():
+            continue
+        names = {file.name for file in directory.iterdir()}
+        data = [f"{stem}_{datatype}{extension}" for extension in extensions]
+        if f"{stem}_split-01_meg.fif" in names:
+            data = [f"{stem}_split-01_meg.fif"]
+        required = {*data, f"{stem}_{datatype}.json", f"{stem}_channels.tsv"}
+        if has_events:
+            required.add(f"{stem}_events.tsv")
+        shared = {
+            name
+            for name in names
+            if re.fullmatch(
+                rf"{session}{acquisition}(_space-[A-Za-z0-9]+)?"
+                r"_(coordsystem|electrodes)\.(json|tsv)",
+                name,
+            )
+        }
+        needs_coordinates = path.subject != "emptyroom" and (
+            datatype == "meg" or raw.info["dig"]
+        )
+        if (
+            not required <= names
+            or (needs_coordinates and not shared)
+            or f"{datatype}/{data[0]}"
+            not in _read_table(destination / scans, "filename")[1]
+            or f"sub-{path.subject}"
+            not in _read_table(destination / participants, "participant_id")[1]
+        ):
+            continue
+        own = {
+            name
+            for name in names
+            if re.fullmatch(
+                rf"{stem}(_split-\d+)?_({datatype}|channels|events)\.\w+", name
+            )
+        }
+        files = {folder / datatype / name for name in own | shared}
+        files |= {scans, participants}
+        # Files which are written with every recording
+        files |= {
+            file.relative_to(destination)
+            for pattern in ("README*", "participants.json")
+            for file in destination.glob(pattern)
+        }
+        return (
+            path.copy().update(
+                datatype=datatype, suffix=datatype, extension=extensions[0]
+            ),
+            files,
+        )
+    return None
+
+
+def _merge_table(
+    existing, new, key, *, overwrite, delete_other_files, kept_rows=frozenset()
+):
     """Merge existing rows into the new table, so that no kept data gets unlisted."""
     old_columns, old_rows = _read_table(existing, key)
     new_columns, new_rows = _read_table(new, key)
     columns = list(dict.fromkeys(old_columns + new_columns))
-    names = [name for name in old_rows if name in new_rows or not delete_other_files]
+    names = [
+        name
+        for name in old_rows
+        if name in new_rows or name in kept_rows or not delete_other_files
+    ]
     names += [name for name in new_rows if name not in old_rows]
     lines = ["\t".join(columns)]
     for name in names:
@@ -372,8 +453,14 @@ def _merge_table(existing, new, key, *, overwrite, delete_other_files):
     new.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
-def _publish(root, destination, *, overwrite, delete_other_files):
-    """Move the complete export from root to a new or existing destination."""
+def _publish(
+    root, destination, *, overwrite, delete_other_files, kept_files=frozenset()
+):
+    """Move the complete export from root to a new or existing destination.
+
+    ``kept_files`` are part of the export, but were not written to root since they
+    already exist in the destination.
+    """
     # Recheck at publication time, the export may have taken a long time.
     _check_destination(destination)
     if not destination.exists() or not any(destination.iterdir()):
@@ -381,6 +468,12 @@ def _publish(root, destination, *, overwrite, delete_other_files):
             destination.rmdir()
         root.replace(destination)
         return
+    for path in kept_files:
+        # Merge tables without new rows too, they may list deleted recordings.
+        if _table_key(path) is not None and not (root / path).exists():
+            header = (destination / path).read_text(encoding="utf-8-sig").split("\n")[0]
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(f"{header}\n", encoding="utf-8", newline="\n")
     files = _relative_files(root)
     # Merge before touching the destination, so that invalid tables change nothing.
     tables = set()
@@ -393,11 +486,18 @@ def _publish(root, destination, *, overwrite, delete_other_files):
                 key,
                 overwrite=overwrite,
                 delete_other_files=delete_other_files,
+                # Rows are named after a subject folder or relative file.
+                kept_rows={kept.parts[0] for kept in kept_files}
+                | {
+                    kept.relative_to(path.parent).as_posix()
+                    for kept in kept_files
+                    if kept.is_relative_to(path.parent)
+                },
             )
             tables.add(path)
     if delete_other_files:
         # Delete before writing: names may differ only in case on some file systems.
-        written = {os.path.normcase(path) for path in files}
+        written = {os.path.normcase(path) for path in (*files, *kept_files)}
         for path in _relative_files(destination):
             # Keep hidden top-level entries like .git, .datalad or .bidsignore
             if path.parts[0].startswith(".") or os.path.normcase(path) in written:
@@ -468,7 +568,8 @@ def export_project_bids(
     The destination is changed only after the entire export has been prepared.
 
     In an existing BIDS dataset, files which are also part of this export are kept
-    unless ``overwrite`` is True. Files which are not part of this export are kept
+    unless ``overwrite`` is True, and the data of recordings which are completely
+    exported already is not copied again. Files which are not part of this export are kept
     unless ``delete_other_files`` is True. Rows of participants.tsv and scans.tsv are
     merged accordingly. ``copy_watershed`` adds ``bem/watershed`` and the
     BEM surfaces, e.g. ``bem/inner_skull.surf``, to the FreeSurfer derivatives where
@@ -609,6 +710,38 @@ def export_project_bids(
                 "Exported dataset" if anonymize else project.name,
                 metadata=dataset_description,
             )
+            recording_paths, recording_events, skipped = {}, {}, {}
+            for recording in recordings:
+                path = BIDSPath(
+                    root=root,
+                    subject=recording.subject,
+                    session=recording.session or None,
+                    task=recording.task,
+                    run=recording.run or None,
+                    acquisition=acquisitions.get(recording.name),
+                )
+                events_path = (
+                    Path(project.data_path)
+                    / recording.name
+                    / f"{recording.name}_{project.p_preset}-eve.fif"
+                )
+                events = mne.read_events(events_path) if events_path.is_file() else None
+                recording_paths[recording.name] = path
+                recording_events[recording.name] = events
+                raw = raws[recording.name]
+                has_events = bool(
+                    len(raw.annotations) or (events is not None and len(events))
+                )
+                if not overwrite:
+                    exported = _exported_files(destination, path, raw, has_events)
+                    if exported is not None:
+                        skipped[recording.name] = exported
+            # New recordings refer to their empty-room recording in root.
+            needed_empty = {
+                project.meeg_to_erm.get(recording.name)
+                for recording in recordings
+                if recording.name not in skipped
+            }
             empty_paths = {}
             runs = Counter()
             for name in empty_names:
@@ -624,6 +757,21 @@ def export_project_bids(
                     datatype="meg",
                     acquisition=acquisitions.get(name),
                 )
+                if not overwrite and name not in needed_empty:
+                    date = raws[name].info["meas_date"]
+                    if anonymization is not None:
+                        date -= timedelta(anonymization["daysback"])
+                    exported = _exported_files(
+                        destination,
+                        path.copy().update(session=date.strftime("%Y%m%d")),
+                        raws[name],
+                        has_events=False,
+                    )
+                    if exported is not None:
+                        skipped[name] = exported
+                        logger().info(f"Kept existing recording: {name}")
+                        progress(f"Kept existing recording: {name}", advance=True)
+                        continue
                 empty_paths[name] = write_raw_bids(
                     raws[name],
                     path,
@@ -632,22 +780,18 @@ def export_project_bids(
                 progress(f"Exported empty-room recording: {name}", advance=True)
             transforms = []
             for recording in recordings:
+                if recording.name in skipped:
+                    if recording.name in trans_paths:
+                        transforms.append(
+                            (skipped[recording.name][0], trans_paths[recording.name])
+                        )
+                    logger().info(f"Kept existing recording: {recording.name}")
+                    progress(f"Kept existing recording: {recording.name}", advance=True)
+                    continue
                 progress(f"Exporting recording: {recording.name}")
                 logger().info(f"Exporting BIDS recording {recording.name}")
-                path = BIDSPath(
-                    root=root,
-                    subject=recording.subject,
-                    session=recording.session or None,
-                    task=recording.task,
-                    run=recording.run or None,
-                    acquisition=acquisitions.get(recording.name),
-                )
-                events_path = (
-                    Path(project.data_path)
-                    / recording.name
-                    / f"{recording.name}_{project.p_preset}-eve.fif"
-                )
-                events = mne.read_events(events_path) if events_path.is_file() else None
+                path = recording_paths[recording.name]
+                events = recording_events[recording.name]
                 raw = raws[recording.name]
                 raw_path = write_raw_bids(
                     raw,
@@ -732,6 +876,7 @@ def export_project_bids(
                 destination,
                 overwrite=overwrite,
                 delete_other_files=delete_other_files,
+                kept_files=frozenset().union(*(files for _, files in skipped.values())),
             )
     progress("BIDS export complete.", advance=True)
     logger().info(f"BIDS export complete: {destination}")

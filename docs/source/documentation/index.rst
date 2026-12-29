@@ -20,7 +20,8 @@ not contain the project or FreeSurfer source folders. Two independent options, b
 off by default, control what happens to the files already in it:
 
 * **Overwrite existing files** replaces files that are also part of this export.
-  Otherwise they are kept and only missing files are added. This includes
+  Otherwise they are kept and only missing files are added. Recordings which are
+  completely exported already are then not copied again. This includes
   ``README`` and ``dataset_description.json``, so changed dataset-description
   entries only take effect with this option.
 * **Delete files not part of this export** permanently deletes all files this
