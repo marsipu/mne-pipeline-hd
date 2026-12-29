@@ -237,7 +237,8 @@ class BIDSExportDialog(QDialog):
             "Copy watershed BEM with FreeSurfer segmentations"
         )
         self.copy_watershed.setToolTip(
-            "Include the bem/watershed folder of each exported segmentation, "
+            "Include the bem/watershed folder and the BEM surfaces "
+            "(e.g. bem/inner_skull.surf) of each exported segmentation, "
             "if available."
         )
         layout.addWidget(self.copy_watershed)

@@ -34,8 +34,9 @@ from mne_nodes.backend.bids_mapping import (
 from mne_pipeline_hd.pipeline.pipeline_utils import logger, type_json_hook
 
 # Exclude pipeline-generated source models and inverse solutions. From bem/, only the
-# watershed surfaces can be included optionally.
+# watershed and BEM surfaces can be included optionally.
 FREESURFER_DIRECTORIES = ("mri", "surf", "label", "stats", "scripts")
+BEM_SURFACES = ("brain", "inner_skull", "outer_skull", "outer_skin")
 
 DATASET_DESCRIPTION_FIELDS = {
     "name": ("Dataset name", False),
@@ -418,8 +419,19 @@ def _publish(root, destination, *, overwrite, delete_other_files):
 
 
 def _copy_watershed(source, target):
-    """Copy watershed surfaces, renaming their FreeSurfer subject prefix."""
+    """Copy watershed and BEM surfaces, renaming their FreeSurfer subject prefix."""
     watershed = source / "bem" / "watershed"
+    for name in BEM_SURFACES:
+        # bem/*.surf may be missing or a link from WSL, which Windows can't read.
+        # os.path.isfile is False for these links, while Path.is_file may raise.
+        for surface in (
+            source / "bem" / f"{name}.surf",
+            watershed / f"{source.name}_{name}_surface",
+        ):
+            if os.path.isfile(surface):
+                (target / "bem").mkdir(exist_ok=True)
+                shutil.copy2(surface, target / "bem" / f"{name}.surf")
+                break
     if not watershed.is_dir():
         logger().warning(f"No watershed BEM found for {source.name}, skipping.")
         return
@@ -458,8 +470,9 @@ def export_project_bids(
     In an existing BIDS dataset, files which are also part of this export are kept
     unless ``overwrite`` is True. Files which are not part of this export are kept
     unless ``delete_other_files`` is True. Rows of participants.tsv and scans.tsv are
-    merged accordingly. ``copy_watershed`` adds ``bem/watershed`` to the FreeSurfer
-    derivatives where available.
+    merged accordingly. ``copy_watershed`` adds ``bem/watershed`` and the
+    BEM surfaces, e.g. ``bem/inner_skull.surf``, to the FreeSurfer derivatives where
+    available.
     """
     if worker_signals is not None:
         worker_signals.pgbar_text.emit("Validating BIDS export...")

@@ -212,11 +212,14 @@ The export includes:
   directories in ``derivatives/freesurfer/sub-<label>``. Pipeline source models,
   BEM solutions and other files outside these reconstruction directories are
   excluded.
-* Optionally the ``bem/watershed`` folder of each exported segmentation, with
+* Optionally the ``bem/watershed`` folder and the BEM surfaces ``brain.surf``,
+  ``inner_skull.surf``, ``outer_skull.surf`` and ``outer_skin.surf`` in ``bem`` of
+  each exported segmentation, with
   **Copy watershed BEM with FreeSurfer segmentations** (off by default). The original
   FreeSurfer subject name at the start of the file names is replaced by the exported
-  folder name, e.g. ``sub-001_inner_skull_surface``. Segmentations without this
-  folder are exported without it and a warning is logged.
+  folder name, e.g. ``sub-001_inner_skull_surface``. Missing or
+  unreadable BEM surfaces are created from the watershed folder. Segmentations
+  without this folder are exported without it and a warning is logged.
 * Existing recording-specific ``*-trans.fif`` files in
   ``derivatives/mne-nodes``, where MNE-Nodes finds them automatically, for example
   ``sub-001/ses-01/meg/sub-001_ses-01_task-rest_run-01_trans.fif``.

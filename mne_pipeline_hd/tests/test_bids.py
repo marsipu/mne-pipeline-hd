@@ -785,6 +785,9 @@ def test_copy_watershed(bids_project, tmp_path, copy_watershed):
             watershed.mkdir()
             (watershed / f"{name}_inner_skull_surface").write_text(name)
             (watershed / "ws.mgz").write_text("ws")
+    # Edited surfaces are kept, missing ones are created from the watershed folder.
+    bem = Path(project.ct.subjects_dir) / "original" / "bem"
+    (bem / "inner_skull.surf").write_text("edited")
     destination = tmp_path / "bids"
     export_project_bids(
         project,
@@ -800,14 +803,20 @@ def test_copy_watershed(bids_project, tmp_path, copy_watershed):
     } | {path.relative_to(root).as_posix() for path in root.glob("*/bem/**/*_surface")}
     assert files == (
         {
+            "sub-001/bem/inner_skull.surf",
             "sub-001/bem/watershed/sub-001_inner_skull_surface",
             "sub-001/bem/watershed/ws.mgz",
+            "tpl-average/bem/inner_skull.surf",
             "tpl-average/bem/watershed/tpl-average_inner_skull_surface",
             "tpl-average/bem/watershed/ws.mgz",
         }
         if copy_watershed
         else set()
     )
+    if copy_watershed:
+        for folder, content in (("sub-001", "edited"), ("tpl-average", "template")):
+            surface = root / folder / "bem" / "inner_skull.surf"
+            assert surface.read_text() == content
     assert (root / "sub-002" / "surf").is_dir()
 
 
