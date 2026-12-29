@@ -25,8 +25,8 @@ off by default, control what happens to the files already in it:
   entries only take effect with this option.
 * **Delete files not part of this export** permanently deletes all files this
   export would not write, after a confirmation. This includes derivatives from other
-  software, and recordings or MRIs that are not selected when exporting only checked
-  rows. Hidden top-level entries such as ``.git`` or ``.bidsignore`` are kept, and
+  software, and unchecked recordings or MRIs.
+  Hidden top-level entries such as ``.git`` or ``.bidsignore`` are kept, and
   linked directories are not followed. Otherwise all these files are kept.
 
 ``participants.tsv`` and ``*_scans.tsv`` are always merged row by row, so that they
@@ -178,21 +178,22 @@ infers any sessions left blank.
 Exported data
 -------------
 
-By default the entire project is exported. Enable **Export selected items only
-(checked rows)** to use the checkboxes in the first column of each table.
+By default the entire project is exported. Uncheck recordings or FreeSurfer subjects
+in the first column of the tables to exclude them.
 Recording and FreeSurfer selections are independent: selecting a recording does
 not force its MRI to be exported. Included MRIs must still have consistent BIDS
-subject labels. Only empty-room recordings assigned to included recordings are
-automatically included in this mode; unrelated empty-room recordings are omitted.
+subject labels. If any recording is excluded, only empty-room recordings assigned to
+included recordings are exported; otherwise all of them are.
+Files of excluded items which already exist in the destination are kept, unless
+**Delete files not part of this export** is enabled.
 Unselected files are not opened or required to exist. Selecting only FreeSurfer
 subjects is supported; an entirely empty selection is rejected. Session inference
-also respects the selection when the toggle is enabled. Regex application still
+also respects the selection. Regex application still
 operates on all rows.
 
 The export includes:
 
-* All original MEG/EEG recordings by default, or checked recordings in selection
-  mode. MNE-BIDS writes
+* All checked original MEG/EEG recordings. MNE-BIDS writes
   available recording metadata, annotations, channel information, digitization
   and participant information. Project bad-channel assignments are included.
   EEG/iEEG recordings stored as FIF are converted to BrainVision using pybv.
@@ -202,8 +203,8 @@ The export includes:
   in-memory mapping or just labels selected for epoching. Save event-ID edits
   before exporting. A missing or invalid event-ID JSON file fails the export
   explicitly. Unlabelled event codes receive ``event/<code>`` descriptions.
-* All original empty-room recordings, including unassigned recordings, under
-  ``sub-emptyroom``. Measurement dates are required. Recordings sharing a date
+* Original empty-room recordings, including unassigned recordings if no recording
+  is excluded, under ``sub-emptyroom``. Measurement dates are required. Recordings sharing a date
   have distinct run numbers. Assigned recordings are linked through MNE-BIDS'
   ``AssociatedEmptyRoom`` metadata.
 * Available ``mri/T1.mgz`` images as BIDS T1w images. These are reconstructed T1

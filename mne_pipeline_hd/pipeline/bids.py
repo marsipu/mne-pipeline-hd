@@ -505,9 +505,11 @@ def export_project_bids(
             )
     _check_destination(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    # Excluding only MRIs keeps unassigned empty-room recordings.
+    all_recordings = {r.name for r in recordings} == set(project.all_meeg)
     empty_names = list(
         dict.fromkeys(
-            ([] if selected_only else list(project.all_erm))
+            (list(project.all_erm) if all_recordings else [])
             + [
                 project.meeg_to_erm[name]
                 for name in [recording.name for recording in recordings]

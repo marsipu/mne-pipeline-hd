@@ -160,9 +160,7 @@ def test_selection_mapping(qtbot):
     _parent, dialog = _dialog(qtbot, ["first", "second"])
     dialog.recordings.item(1, 0).setCheckState(Qt.Unchecked)
     dialog.mris.item(0, 0).setCheckState(Qt.Unchecked)
-    assert not dialog.selected_only.isChecked()
     assert len(dialog._mapping()[0]) == 2
-    dialog.selected_only.setChecked(True)
     recordings, mris = dialog._mapping(selected=True)
     assert [recording.name for recording in recordings] == ["first"]
     assert mris == {}
@@ -191,10 +189,11 @@ def test_shared_template_dialog(qtbot):
     assert dialog._shared_mris() == frozenset({"fsaverage"})
 
 
-def test_export_selection_forwarded(qtbot, monkeypatch, tmp_path):
+@pytest.mark.parametrize("names", [["first"], ["first", "second"]])
+def test_export_selection_forwarded(qtbot, monkeypatch, tmp_path, names):
     _parent, dialog = _dialog(qtbot, ["first", "second"])
-    dialog.selected_only.setChecked(True)
-    dialog.recordings.item(1, 0).setCheckState(Qt.Unchecked)
+    if "second" not in names:
+        dialog.recordings.item(1, 0).setCheckState(Qt.Unchecked)
     dialog.mris.item(0, 0).setCheckState(Qt.Unchecked)
     dialog.destination.setText(str(tmp_path / "bids"))
     captured = []
@@ -210,7 +209,7 @@ def test_export_selection_forwarded(qtbot, monkeypatch, tmp_path):
     dialog.project.export_bids = lambda **kwargs: None
     qtbot.mouseClick(dialog.export_button, Qt.LeftButton)
     assert captured[0]["selected_only"] is True
-    assert [recording.name for recording in captured[0]["recordings"]] == ["first"]
+    assert [recording.name for recording in captured[0]["recordings"]] == names
     assert captured[0]["mri_subjects"] == {}
 
 
@@ -261,7 +260,6 @@ def test_existing_dataset_options_forwarded(qtbot, monkeypatch, tmp_path):
 def test_session_inference_selection_updates_correct_row(qtbot, monkeypatch, tmp_path):
     _parent, dialog = _dialog(qtbot, ["first", "second"])
     dialog.project.data_path = str(tmp_path)
-    dialog.selected_only.setChecked(True)
     dialog.recordings.item(0, 0).setCheckState(Qt.Unchecked)
     calls = []
 

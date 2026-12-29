@@ -572,6 +572,20 @@ def test_selected_export(bids_project, tmp_path, include_mri):
     assert not list(destination.rglob("*excluded*"))
 
 
+def test_excluded_mri_keeps_unassigned_empty_room(bids_project, tmp_path):
+    project = bids_project
+    project.all_meeg = ["recording"]
+    project.all_erm = ["unassigned"]
+    project.all_fsmri = ["excluded-missing-mri"]
+    _raw(project, "recording")
+    _raw(project, "unassigned")
+    destination = tmp_path / "bids"
+    recordings = [BIDSRecording("recording", "001", task="rest")]
+    export_project_bids(project, destination, recordings, {}, selected_only=True)
+    assert (destination / "sub-emptyroom").is_dir()
+    assert not (destination / "derivatives" / "freesurfer").exists()
+
+
 def test_selected_mri_only_export(bids_project, tmp_path):
     project = bids_project
     _mri(project, "included-mri")

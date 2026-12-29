@@ -106,9 +106,11 @@ class BIDSExportDialog(QDialog):
 
         layout = QVBoxLayout(self)
         info = QLabel(
-            "Export all original recordings, all empty-room recordings, events from "
-            "the active parameter preset, T1 images, FreeSurfer reconstructions and "
-            "existing transforms. No epochs or other pipeline derivatives are exported.\n"
+            "Export the checked original recordings and FreeSurfer reconstructions with "
+            "T1 images, empty-room recordings, existing transforms and events from the "
+            "active parameter preset. If recordings are unchecked, only empty-room "
+            "recordings assigned to checked ones are exported. No epochs or other "
+            "pipeline derivatives are exported.\n"
             "Review the suggested labels below. Recordings sharing a participant MRI "
             "must use the same subject. Mark shared anatomy using Shared template "
             "to allow different subjects. Empty sessions are inferred at export from matching "
@@ -145,8 +147,6 @@ class BIDSExportDialog(QDialog):
         self.pattern_status.setWordWrap(True)
         self.pattern_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         layout.addWidget(self.pattern_status)
-        self.selected_only = QCheckBox("Export selected items only (checked rows)")
-        layout.addWidget(self.selected_only)
         self.tables = QSplitter(Qt.Horizontal)
         recordings_panel = QWidget(self)
         recordings_layout = QVBoxLayout(recordings_panel)
@@ -294,6 +294,14 @@ class BIDSExportDialog(QDialog):
         }
         return recordings, mri_subjects
 
+    def _selected_only(self):
+        """Return whether any recording or MRI is excluded from the export."""
+        return any(
+            table.item(row, 0).checkState() != Qt.Checked
+            for table in (self.recordings, self.mris)
+            for row in range(table.rowCount())
+        )
+
     def _shared_mris(self):
         return frozenset(
             self.mris.item(row, 0).text()
@@ -329,9 +337,8 @@ class BIDSExportDialog(QDialog):
         )
 
     def _infer_sessions(self):
-        recordings, mri_subjects = self._mapping(
-            selected=self.selected_only.isChecked()
-        )
+        recordings, mri_subjects = self._mapping(selected=True)
+        selected_only = self._selected_only()
         if all(recording.session for recording in recordings):
             self.pattern_status.setText("No blank sessions to infer.")
             return
@@ -341,7 +348,7 @@ class BIDSExportDialog(QDialog):
                 recordings,
                 mri_subjects,
                 allow_missing_sessions=True,
-                allow_subset=self.selected_only.isChecked(),
+                allow_subset=selected_only,
                 shared_mris=self._shared_mris(),
             )
         except ValueError as error:
@@ -354,7 +361,7 @@ class BIDSExportDialog(QDialog):
             self._infer_session_metadata,
             recordings=recordings,
             mri_subjects=mri_subjects,
-            selected_only=self.selected_only.isChecked(),
+            selected_only=selected_only,
             shared_mris=self._shared_mris(),
             title="Inferring BIDS sessions",
             return_exception=True,
@@ -396,7 +403,6 @@ class BIDSExportDialog(QDialog):
             self.apply_pattern_button,
             self.infer_sessions_button,
             self.export_button,
-            self.selected_only,
         ):
             widget.setEnabled(enabled)
 
@@ -433,16 +439,15 @@ class BIDSExportDialog(QDialog):
         if not destination:
             QMessageBox.warning(self, "BIDS export", "Set a destination directory.")
             return
-        recordings, mri_subjects = self._mapping(
-            selected=self.selected_only.isChecked()
-        )
+        recordings, mri_subjects = self._mapping(selected=True)
+        selected_only = self._selected_only()
         try:
             validate_bids_mapping(
                 self.project,
                 recordings,
                 mri_subjects,
                 allow_missing_sessions=True,
-                allow_subset=self.selected_only.isChecked(),
+                allow_subset=selected_only,
                 shared_mris=self._shared_mris(),
             )
         except ValueError as error:
@@ -461,7 +466,7 @@ class BIDSExportDialog(QDialog):
             mri_subjects=mri_subjects,
             anonymize=self.anonymize.isChecked(),
             dataset_description=dict(self.dataset_description),
-            selected_only=self.selected_only.isChecked(),
+            selected_only=selected_only,
             shared_mris=self._shared_mris(),
             overwrite=self.overwrite.isChecked(),
             delete_other_files=self.delete_other_files.isChecked(),
