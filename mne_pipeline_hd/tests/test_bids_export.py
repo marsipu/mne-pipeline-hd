@@ -3,6 +3,7 @@
 import sys
 from datetime import UTC, datetime
 from functools import partial
+from importlib.util import find_spec
 from threading import Event, get_ident
 from types import SimpleNamespace
 
@@ -32,6 +33,13 @@ def _dialog(qtbot, names=None):
     qtbot.addWidget(parent)
     dialog = BIDSExportDialog(parent)
     return parent, dialog
+
+
+def _patch_read_info(monkeypatch, function):
+    """Replace reading recording headers for all versions of mne-nodes."""
+    monkeypatch.setattr("mne.io.read_info", function)
+    if find_spec("mne_nodes.backend.fif_header") is not None:
+        monkeypatch.setattr("mne_nodes.backend.fif_header.read_fif_info", function)
 
 
 def test_bids_dialog_mapping(qtbot, monkeypatch, tmp_path):
@@ -257,7 +265,10 @@ def test_existing_dataset_options_forwarded(qtbot, monkeypatch, tmp_path):
     assert len(captured) == 3
 
 
-def test_session_inference_selection_updates_correct_row(qtbot, monkeypatch, tmp_path):
+@pytest.mark.parametrize("released_mne_nodes", [False, True])
+def test_session_inference_selection_updates_correct_row(
+    qtbot, monkeypatch, tmp_path, released_mne_nodes
+):
     _parent, dialog = _dialog(qtbot, ["first", "second"])
     dialog.project.data_path = str(tmp_path)
     dialog.recordings.item(0, 0).setCheckState(Qt.Unchecked)
@@ -267,7 +278,10 @@ def test_session_inference_selection_updates_correct_row(qtbot, monkeypatch, tmp
         calls.append(path.parent.name)
         return {"dig": None, "meas_date": datetime(2020, 1, 1, tzinfo=UTC)}
 
-    monkeypatch.setattr("mne_nodes.backend.fif_header.read_fif_info", read_info)
+    _patch_read_info(monkeypatch, read_info)
+    if released_mne_nodes:
+        # Released versions can't read headers in threads yet.
+        monkeypatch.setitem(sys.modules, "mne_nodes.backend.fif_header", None)
     qtbot.mouseClick(dialog.infer_sessions_button, Qt.LeftButton)
     qtbot.waitUntil(dialog.infer_sessions_button.isEnabled)
     assert calls == ["second"]
@@ -332,8 +346,8 @@ def test_optional_regex_group_and_quantifier():
 def test_letter_run_labels_dialog(qtbot, monkeypatch, pattern):
     _parent, dialog = _dialog(qtbot, ["pp1a_256_b", "pp1a_256_a"])
     dialog.project.data_path = "unused"
-    monkeypatch.setattr(
-        "mne_nodes.backend.fif_header.read_fif_info",
+    _patch_read_info(
+        monkeypatch,
         lambda path: pytest.fail("Applying a regex must not read recording headers"),
     )
     dialog.filename_pattern.setText(pattern)
@@ -358,7 +372,7 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
         day = 2 if path.parent.name == names[2] else 1
         return {"dig": None, "meas_date": datetime(2020, 1, day, tzinfo=UTC)}
 
-    monkeypatch.setattr("mne_nodes.backend.fif_header.read_fif_info", read_info)
+    _patch_read_info(monkeypatch, read_info)
     dialog.filename_pattern.setText("{subject}_{task}_{run}")
     qtbot.mouseClick(dialog.apply_pattern_button, Qt.LeftButton)
     assert calls == []
@@ -373,7 +387,7 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
             raise RuntimeError("Test did not release metadata reader")
         return read_info(path)
 
-    monkeypatch.setattr("mne_nodes.backend.fif_header.read_fif_info", slow_read_info)
+    _patch_read_info(monkeypatch, slow_read_info)
     qtbot.mouseClick(dialog.infer_sessions_button, Qt.LeftButton)
     try:
         qtbot.waitUntil(started.is_set)
@@ -418,7 +432,7 @@ def test_pattern_inference_errors_leave_tables_unchanged(
             raise FileNotFoundError("Missing recording")
         return {"dig": None, "meas_date": None}
 
-    monkeypatch.setattr("mne_nodes.backend.fif_header.read_fif_info", read_info)
+    _patch_read_info(monkeypatch, read_info)
     dialog.filename_pattern.setText("{subject}_{task}_{run}")
     qtbot.mouseClick(dialog.apply_pattern_button, Qt.LeftButton)
     before = dialog._mapping()
@@ -433,8 +447,8 @@ def test_pattern_inference_errors_leave_tables_unchanged(
 def test_session_inference_skips_filled_sessions(qtbot, monkeypatch):
     _parent, dialog = _dialog(qtbot)
     dialog.recordings.item(0, 2).setText("manual")
-    monkeypatch.setattr(
-        "mne_nodes.backend.fif_header.read_fif_info",
+    _patch_read_info(
+        monkeypatch,
         lambda path: pytest.fail("Filled sessions do not need metadata"),
     )
     qtbot.mouseClick(dialog.infer_sessions_button, Qt.LeftButton)

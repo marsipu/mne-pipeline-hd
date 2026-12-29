@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import mne
 from qtpy import compat
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
@@ -367,22 +368,35 @@ class BIDSExportDialog(QDialog):
         )
         self.session_worker_dialog.thread_finished.connect(self._sessions_finished)
 
-    def _infer_session_metadata(
-        self, recordings, mri_subjects, selected_only, shared_mris, worker_signals
-    ):
-        # Not in released versions of mne-nodes yet, so don't import it at startup.
-        from mne_nodes.backend.fif_header import read_fif_info
-        from mne_nodes.backend.threads import map_threads
-
-        names = [recording.name for recording in recordings]
+    def _read_infos(self, names, worker_signals):
         data_path = Path(self.project.data_path)
+        paths = {name: data_path / name / f"{name}-raw.fif" for name in names}
+        try:
+            from mne_nodes.backend.fif_header import read_fif_info
+            from mne_nodes.backend.threads import map_threads
+        except ImportError:
+            # Not in released versions of mne-nodes yet, read one by one instead.
+            infos = {}
+            worker_signals.pgbar_max.emit(len(names))
+            for number, (name, path) in enumerate(paths.items(), 1):
+                worker_signals.pgbar_text.emit(f"Reading metadata: {name}")
+                infos[name] = mne.io.read_info(path)
+                worker_signals.pgbar_n.emit(number)
+            return infos
         results = map_threads(
-            lambda name: read_fif_info(data_path / name / f"{name}-raw.fif"),
+            lambda name: read_fif_info(paths[name]),
             names,
             worker_signals=worker_signals,
             text=lambda name: f"Reading metadata: {name}",
         )
-        infos = dict(zip(names, results, strict=True))
+        return dict(zip(names, results, strict=True))
+
+    def _infer_session_metadata(
+        self, recordings, mri_subjects, selected_only, shared_mris, worker_signals
+    ):
+        infos = self._read_infos(
+            [recording.name for recording in recordings], worker_signals
+        )
         worker_signals.pgbar_text.emit(
             "Grouping digitization points and measurement dates..."
         )
