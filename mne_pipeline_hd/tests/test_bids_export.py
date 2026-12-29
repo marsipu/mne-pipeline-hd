@@ -172,9 +172,10 @@ def test_selection_mapping(qtbot):
     recordings, mris = dialog._mapping(selected=True)
     assert [recording.name for recording in recordings] == ["first"]
     assert mris == {}
-    # Select all recordings, but no MRIs.
-    qtbot.mouseClick(dialog.select_buttons[0], Qt.LeftButton)
-    qtbot.mouseClick(dialog.select_buttons[3], Qt.LeftButton)
+    # Select all recordings, but no MRIs. Simulated mouse clicks miss these buttons
+    # on macOS, so trigger them directly.
+    dialog.select_buttons[0].click()
+    dialog.select_buttons[3].click()
     recordings, mris = dialog._mapping(selected=True)
     assert len(recordings) == 2
     assert mris == {}
