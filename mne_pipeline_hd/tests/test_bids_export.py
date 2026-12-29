@@ -267,7 +267,7 @@ def test_session_inference_selection_updates_correct_row(qtbot, monkeypatch, tmp
         calls.append(path.parent.name)
         return {"dig": None, "meas_date": datetime(2020, 1, 1, tzinfo=UTC)}
 
-    monkeypatch.setattr("mne_pipeline_hd.gui.bids_export.mne.io.read_info", read_info)
+    monkeypatch.setattr("mne_nodes.backend.fif_header.read_fif_info", read_info)
     qtbot.mouseClick(dialog.infer_sessions_button, Qt.LeftButton)
     qtbot.waitUntil(dialog.infer_sessions_button.isEnabled)
     assert calls == ["second"]
@@ -333,7 +333,7 @@ def test_letter_run_labels_dialog(qtbot, monkeypatch, pattern):
     _parent, dialog = _dialog(qtbot, ["pp1a_256_b", "pp1a_256_a"])
     dialog.project.data_path = "unused"
     monkeypatch.setattr(
-        "mne_pipeline_hd.gui.bids_export.mne.io.read_info",
+        "mne_nodes.backend.fif_header.read_fif_info",
         lambda path: pytest.fail("Applying a regex must not read recording headers"),
     )
     dialog.filename_pattern.setText(pattern)
@@ -358,7 +358,7 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
         day = 2 if path.parent.name == names[2] else 1
         return {"dig": None, "meas_date": datetime(2020, 1, day, tzinfo=UTC)}
 
-    monkeypatch.setattr("mne_pipeline_hd.gui.bids_export.mne.io.read_info", read_info)
+    monkeypatch.setattr("mne_nodes.backend.fif_header.read_fif_info", read_info)
     dialog.filename_pattern.setText("{subject}_{task}_{run}")
     qtbot.mouseClick(dialog.apply_pattern_button, Qt.LeftButton)
     assert calls == []
@@ -373,9 +373,7 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
             raise RuntimeError("Test did not release metadata reader")
         return read_info(path)
 
-    monkeypatch.setattr(
-        "mne_pipeline_hd.gui.bids_export.mne.io.read_info", slow_read_info
-    )
+    monkeypatch.setattr("mne_nodes.backend.fif_header.read_fif_info", slow_read_info)
     qtbot.mouseClick(dialog.infer_sessions_button, Qt.LeftButton)
     try:
         qtbot.waitUntil(started.is_set)
@@ -396,8 +394,10 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
         "visit",
         "01",
     ]
-    assert len(calls) == 3
-    assert calls[0] == tmp_path / names[0] / f"{names[0]}-raw.fif"
+    # The files are read in several threads, so in any order.
+    assert sorted(calls) == sorted(
+        tmp_path / name / f"{name}-raw.fif" for name in names
+    )
     assert dialog.mris.item(0, 1).text() == "pp1"
 
 
@@ -418,7 +418,7 @@ def test_pattern_inference_errors_leave_tables_unchanged(
             raise FileNotFoundError("Missing recording")
         return {"dig": None, "meas_date": None}
 
-    monkeypatch.setattr("mne_pipeline_hd.gui.bids_export.mne.io.read_info", read_info)
+    monkeypatch.setattr("mne_nodes.backend.fif_header.read_fif_info", read_info)
     dialog.filename_pattern.setText("{subject}_{task}_{run}")
     qtbot.mouseClick(dialog.apply_pattern_button, Qt.LeftButton)
     before = dialog._mapping()
@@ -434,7 +434,7 @@ def test_session_inference_skips_filled_sessions(qtbot, monkeypatch):
     _parent, dialog = _dialog(qtbot)
     dialog.recordings.item(0, 2).setText("manual")
     monkeypatch.setattr(
-        "mne_pipeline_hd.gui.bids_export.mne.io.read_info",
+        "mne_nodes.backend.fif_header.read_fif_info",
         lambda path: pytest.fail("Filled sessions do not need metadata"),
     )
     qtbot.mouseClick(dialog.infer_sessions_button, Qt.LeftButton)

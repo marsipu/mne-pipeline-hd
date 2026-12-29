@@ -2,7 +2,6 @@
 
 from pathlib import Path
 
-import mne
 from qtpy import compat
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
@@ -371,16 +370,19 @@ class BIDSExportDialog(QDialog):
     def _infer_session_metadata(
         self, recordings, mri_subjects, selected_only, shared_mris, worker_signals
     ):
-        infos = {}
-        worker_signals.pgbar_max.emit(len(recordings) + 1)
-        for index, recording in enumerate(recordings, 1):
-            worker_signals.pgbar_text.emit(f"Reading metadata: {recording.name}")
-            infos[recording.name] = mne.io.read_info(
-                Path(self.project.data_path)
-                / recording.name
-                / f"{recording.name}-raw.fif"
-            )
-            worker_signals.pgbar_n.emit(index)
+        # Not in released versions of mne-nodes yet, so don't import it at startup.
+        from mne_nodes.backend.fif_header import read_fif_info
+        from mne_nodes.backend.threads import map_threads
+
+        names = [recording.name for recording in recordings]
+        data_path = Path(self.project.data_path)
+        results = map_threads(
+            lambda name: read_fif_info(data_path / name / f"{name}-raw.fif"),
+            names,
+            worker_signals=worker_signals,
+            text=lambda name: f"Reading metadata: {name}",
+        )
+        infos = dict(zip(names, results, strict=True))
         worker_signals.pgbar_text.emit(
             "Grouping digitization points and measurement dates..."
         )
@@ -392,7 +394,6 @@ class BIDSExportDialog(QDialog):
             allow_subset=selected_only,
             shared_mris=shared_mris,
         )
-        worker_signals.pgbar_n.emit(len(recordings) + 1)
         worker_signals.pgbar_text.emit("Session inference complete.")
         return derived
 
