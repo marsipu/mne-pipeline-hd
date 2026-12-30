@@ -5,22 +5,50 @@ on:
     types: [ published ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The version is derived from the git tags
+          fetch-depth: 0
       - uses: actions/setup-python@v5
       - name: Install dependencies
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install --upgrade build twine
-      - name: Build and publish
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+      - name: Build and check package
         run: |
           python -m build
           twine check dist/*
-          twine upload dist/*
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    # Waits for the approval of a required reviewer of this environment
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mne-pipeline-hd/
+    permissions:
+      # For PyPI trusted publishing, which replaces a stored API token
+      id-token: write
+
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - name: Publish package to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
