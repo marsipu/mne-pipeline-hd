@@ -8,7 +8,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from mne_pipeline_hd.pipeline.mne_nodes_export import export_custom_functions
+from mne_pipeline_hd.pipeline.mne_nodes_export import (
+    _parameter,
+    export_custom_functions,
+)
 
 
 def test_custom_function_export(tmp_path):
@@ -347,3 +350,15 @@ def plot_average(group):
     assert result.returncode == 1
     assert "Skipped unsafe:" in result.stdout
     assert (cli_output / "custom_config.json").is_file()
+
+
+def test_none_option():
+    """mne-nodes only has text options, but a button for None."""
+    row = {"gui_type": "ComboGui", "gui_args": "{'options': [None, 'normal']}"}
+    config = _parameter("pick_ori", {**row, "default": "None"})
+    assert config == {
+        "gui": "ComboGui",
+        "default": None,
+        "options": ["normal"],
+        "none_select": True,
+    }

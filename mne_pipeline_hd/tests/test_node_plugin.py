@@ -17,7 +17,13 @@ from mne_nodes.backend.provenance import condition_paths
 from mne_pipeline_hd.pipeline.bids import export_project_bids
 from mne_pipeline_hd.pipeline.function_utils import RunController
 from mne_pipeline_hd.pipeline.loading import MEEG
-from mne_pipeline_hd.pipeline.node_plugin import result_nodes, selected_nodes
+from mne_pipeline_hd.pipeline.node_plugin import (
+    HDFunction,
+    _run_order,
+    result_nodes,
+    selected_nodes,
+)
+from mne_pipeline_hd.pipeline.node_runner import _keep_shared_projs
 
 NAME = "secret_recording"
 TRIALS = {"auditory": None, "Left visual": None}
@@ -33,6 +39,8 @@ FUNCTIONS = [
     "average_psd",
     "tfr",
 ]
+GROUP_FUNCTIONS = ["export_names", "grand_avg_evokeds"]
+PROJECT_FUNCTIONS = ["compare_groups"]
 CUSTOM = '''
 def _scale(meeg, factor):
     raw = meeg.load_filtered()
@@ -59,6 +67,43 @@ def average_psd(meeg):
     psd = meeg.load_psd_raw()
     psd._data = psd._data + 2 * MEEG(meeg.name, meeg.ct).load_psd_raw()._data
     meeg.save_psd_raw(psd)
+
+
+def _collect(group):
+    return {
+        f"{group.name}-{meeg.name}-{evoked.comment}": evoked.nave
+        for evokeds, meeg in _items(group)
+        for evoked in evokeds
+    }
+
+
+def _items(group):
+    items = []
+    for evokeds, meeg in group.load_items(data_type="evoked"):
+        items.append((evokeds, meeg))
+    return items
+
+
+def export_names(group):
+    """Write a file with data of each recording."""
+    import json
+    from pathlib import Path
+
+    Path(group.save_dir, "names.json").write_text(json.dumps(_collect(group)))
+
+
+def compare_groups(ct):
+    """Write a file with data of all selected groups."""
+    import json
+    from pathlib import Path
+
+    from mne_pipeline_hd.pipeline.loading import Group
+
+    data = {}
+    for name in ct.pr.sel_groups:
+        group = Group(name, ct)
+        data[name] = len(_items(group))
+    Path(ct.pr.save_dir_averages, "groups.json").write_text(json.dumps(data))
 '''
 # Runs the exported pipeline again in mne-nodes, without reusing any results
 RUN = """
@@ -99,15 +144,17 @@ def project(controller, monkeypatch, tmp_path):
     monkeypatch.delitem(sys.modules, "custom_funcs", raising=False)
     row = controller.pd_funcs.loc["eeg_reference_raw"].copy()
     row["module"], row["pkg_name"], row["func_args"] = "custom_funcs", "custom", ""
-    order = list(controller.pd_funcs.index)
-    order.insert(order.index("epoch_raw"), "scale_raw")
-    order.insert(order.index("epoch_raw") + 1, "shift_epochs")
-    order.insert(order.index("compute_psd_raw") + 1, "average_psd")
     rows = [
         row.to_frame(name).T for name in ("scale_raw", "shift_epochs", "average_psd")
     ]
-    table = pd.concat([controller.pd_funcs, *rows])
-    controller.pd_funcs = table.loc[order]
+    # Custom functions are listed last, but don't run last.
+    group_row = row.copy()
+    group_row["target"] = "Group"
+    rows.append(group_row.to_frame("export_names").T)
+    project_row = row.copy()
+    project_row["target"] = "Other"
+    rows.append(project_row.to_frame("compare_groups").T)
+    controller.pd_funcs = pd.concat([controller.pd_funcs, *rows])
 
     project.all_meeg, project.sel_meeg = [NAME], [NAME]
     project.all_erm = ["empty"]
@@ -116,7 +163,14 @@ def project(controller, monkeypatch, tmp_path):
     # Epochs only have the selected events.
     project.meeg_event_id = {NAME: {"auditory": 1, "Left visual": 2, "other": 3}}
     project.meeg_bad_channels = {NAME: ["C4"]}
-    project.sel_functions = [*FUNCTIONS, "grand_avg_evokeds", "source_estimate"]
+    project.sel_functions = [
+        *FUNCTIONS,
+        *GROUP_FUNCTIONS,
+        *PROJECT_FUNCTIONS,
+        "source_estimate",
+    ]
+    project.all_groups = {"all": [NAME], "same": [NAME]}
+    project.sel_groups = ["all", "same"]
     project.parameters[project.p_preset].update(
         lowpass=30.0,
         ch_types=["eeg", "mag"],
@@ -187,17 +241,26 @@ def _python(script, folder, *arguments):
 
 def test_exported_pipeline(project, tmp_path, caplog, monkeypatch):
     """mne-nodes accepts the results and computes the same ones with the plugin."""
+    # Older versions of mne-nodes can't run functions for subjects or all groups.
     # Without its result, the data of the function before it is not the exported one.
     with monkeypatch.context() as patch:
+        patch.setattr(f"{selected_nodes.__module__}.HAS_LEVELS", False)
         patch.setattr(f"{selected_nodes.__module__}._saved_path", lambda *_args: None)
         functions, skipped = selected_nodes(project)
         assert skipped["average_psd"] == "it uses other recordings or groups"
+        assert skipped["compare_groups"] == "it runs for the whole project"
         assert "psd_raw" not in result_nodes(functions)
 
     functions, skipped = selected_nodes(project)
-    assert [function.name for function in functions] == FUNCTIONS
+    assert [f.name for f in functions] == [
+        *FUNCTIONS,
+        *GROUP_FUNCTIONS,
+        *PROJECT_FUNCTIONS,
+    ]
+    levels = {f.name: f.level for f in functions}
+    assert levels["average_psd"] == "subject"
+    assert levels["compare_groups"] == "all"
     assert skipped == {
-        "grand_avg_evokeds": "it runs for groups or the whole project",
         "source_estimate": "no selected function before it computes its input inverse",
     }
     nodes = result_nodes(functions)
@@ -237,6 +300,20 @@ def test_exported_pipeline(project, tmp_path, caplog, monkeypatch):
     )
     _python(generated, settings)
 
+    # Functions of groups get the data of all recordings and conditions.
+    averages = destination / "derivatives" / "hd_test" / "grand_averages"
+    trials = json.loads((averages / "names.json").read_text(encoding="utf-8"))
+    # Both groups write this file, the last one replaces it.
+    assert list(trials) == [f"same-{NAME}-{trial}" for trial in TRIALS]
+    assert len(list(computed.rglob("*hdGrandAvgEvokeds*_ave.fif"))) == 2 * len(TRIALS)
+    groups = json.loads((averages / "groups.json").read_text(encoding="utf-8"))
+    assert groups == {"all": 1, "same": 1}
+    # The result of a subject is not exported, but computed again.
+    psd = next(computed.rglob("*hdAveragePsd*_spectrum.h5"))
+    data = mne.time_frequency.read_spectrum(psd).get_data()
+    expected = MEEG(NAME, project.ct).load_psd_raw().get_data()
+    np.testing.assert_allclose(data, expected, rtol=1e-3)
+
     folder = Path("sub-001", "ses-01", "meg")
     exported = destination / "derivatives" / "mne-nodes" / folder
     prefix = "sub-001_ses-01_task-rest_desc-hd"
@@ -247,10 +324,6 @@ def test_exported_pipeline(project, tmp_path, caplog, monkeypatch):
             lambda path: mne.read_epochs(path, proj=False).get_data(),
         ),
         ("EstimateNoiseCovariance_cov.fif", lambda path: mne.read_cov(path).data),
-        (
-            "AveragePsd_spectrum.h5",
-            lambda path: mne.time_frequency.read_spectrum(path).get_data(),
-        ),
         ("GetEvokeds_ave.fif", lambda path: mne.read_evokeds(path)[0].data),
         (
             "TfrTfPowerAverage_tfr.h5",
@@ -270,6 +343,69 @@ def test_exported_pipeline(project, tmp_path, caplog, monkeypatch):
             np.testing.assert_allclose(
                 data / scale, expected / scale, atol=2e-6, err_msg=name
             )
+
+
+def test_run_order():
+    """Custom functions run between the basic ones which need their data."""
+
+    def function(name, inputs, outputs, package=None, target="MEEG"):
+        inputs = dict.fromkeys(inputs.split(), True)
+        return HDFunction(
+            name, target, "", package, {}, inputs=inputs, outputs=outputs.split()
+        )
+
+    functions = [
+        function("epochs", "raw_filtered events", "epochs"),
+        function("cov", "epochs", "noise_cov"),
+        function("forward", "src", "forward"),
+        function("inverse", "noise_cov forward", "inverse"),
+        function("stcs", "inverse evoked", "stcs"),
+        function("ltc", "stcs src", "ltc"),
+        function("src", "subject", "src", target="FSMRI"),
+        # Reads the forward solution and changes the source space it was made from
+        function("restrict", "forward", "forward src", "custom"),
+        function("evokeds", "clean_epochs", "evoked", "custom"),
+        function("clean", "epochs", "clean_epochs", "custom"),
+        function("average", "noise_cov", "noise_cov", "custom"),
+        function("scale", "noise_cov", "noise_cov", "custom"),
+        function("events", "raw", "events", "custom"),
+    ]
+    names = [f.name for f in _run_order(functions)]
+    assert sorted(names) == sorted(f.name for f in functions)
+    for order in (
+        ["src", "events", "epochs", "cov", "forward", "inverse", "stcs", "ltc"],
+        ["cov", "average", "scale", "inverse"],
+        ["forward", "restrict", "inverse"],
+        ["epochs", "clean", "evokeds", "stcs"],
+    ):
+        assert [name for name in names if name in order] == order
+
+
+def test_shared_projections():
+    """The average of a subject has no projections of single recordings."""
+    names = ["EEG1", "EEG2"]
+
+    def covariance(*vectors):
+        projs = [
+            mne.Projection(
+                active=True,
+                data={
+                    "nrow": 1,
+                    "ncol": 2,
+                    "row_names": None,
+                    "col_names": names,
+                    "data": np.array([vector]),
+                },
+            )
+            for vector in vectors
+        ]
+        return mne.Covariance(np.eye(2), names, [], projs, 10)
+
+    first, second = covariance([1.0, 0], [0, 1.0]), covariance([0.6, 0.8], [0, 1.0])
+    average = first.copy()
+    _keep_shared_projs(average, [{"noise_cov": first}, {"noise_cov": second}])
+    assert average["projs"] == [second["projs"][1]]
+    assert len(first["projs"]) == 2
 
 
 def test_anonymized_functions(project, tmp_path):

@@ -190,8 +190,12 @@ def validate_bids_mapping(
     allow_missing_sessions=False,
     allow_subset=False,
     shared_mris=(),
+    added_mris=(),
 ):
-    """Reject ambiguous or incomplete mappings before writing anything."""
+    """Reject ambiguous or incomplete mappings before writing anything.
+
+    ``added_mris`` are segmentations the functions need besides those of the project.
+    """
     names = [recording.name for recording in recordings]
     if (
         len(names) != len(set(names))
@@ -208,7 +212,7 @@ def validate_bids_mapping(
         for name in project.all_meeg
         if project.meeg_to_fsmri.get(name) not in (None, "None")
     }
-    available_mris = set(project.all_fsmri) | assigned_mris
+    available_mris = {*project.all_fsmri, *assigned_mris, *added_mris}
     if not set(shared_mris) <= available_mris:
         raise ValueError("Shared templates must be registered project MRIs.")
     if not set(mri_subjects) <= available_mris or (
@@ -627,7 +631,7 @@ def export_project_bids(
         allow_subset=selected_only,
         shared_mris=shared_mris,
     )
-    functions = []
+    functions, added_mris = [], []
     if export_functions:
         functions, skipped_functions = selected_nodes(
             project, [recording.name for recording in recordings]
@@ -647,6 +651,15 @@ def export_project_bids(
         )
         if not functions:
             raise ValueError("None of the selected functions can be exported as nodes.")
+        # Morphing needs the surfaces of the segmentation it morphs to.
+        for mri in {mri for function in functions for mri in function.segmentations}:
+            if mri not in mri_subjects:
+                shared_mris |= {mri}
+                added_mris.append(mri)
+                numbers = (f"template{n}" for n in range(1, len(mri_subjects) + 2))
+                mri_subjects[mri] = next(
+                    label for label in numbers if label not in mri_subjects.values()
+                )
     event_ids = _read_event_ids(project) if recordings else {}
     destination = Path(destination).expanduser().resolve()
     for source in (project.project_path, project.ct.subjects_dir):
@@ -727,6 +740,7 @@ def export_project_bids(
             mri_subjects,
             allow_subset=selected_only,
             shared_mris=shared_mris,
+            added_mris=added_mris,
         )
         for name in empty_names:
             if "meg" not in raws[name] or raws[name].info["meas_date"] is None:
@@ -1032,6 +1046,14 @@ def export_project_bids(
             functions,
             [_first_split(path, destination) for path in exported_paths.values()],
             written,
+            {
+                group: [
+                    _first_split(exported_paths[name], destination)
+                    for name in project.all_groups.get(group, [])
+                    if name in exported_paths
+                ]
+                for group in project.sel_groups
+            },
         )
         logger().info(
             f"Pipeline for mne-nodes: {folder.with_suffix('.json')}, its plugin: "

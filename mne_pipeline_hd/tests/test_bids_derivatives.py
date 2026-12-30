@@ -206,7 +206,7 @@ def test_invalid_nodes():
     for nodes, message in (
         ({"epochs": "make_epochs", "epochs_eog": "make_epochs"}, "same file"),
         ({"epochs": " "}, "Enter the name"),
-        ({"morph": "node"}, "Unknown"),
+        ({"unknown": "node"}, "Unknown"),
     ):
         with pytest.raises(ValueError, match=message):
             validate_derivatives(nodes)

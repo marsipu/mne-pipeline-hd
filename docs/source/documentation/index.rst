@@ -68,10 +68,26 @@ it asks for the plugin, select the folder ``hd_<project>`` next to it. MNE-Pipel
 must be installed in the same environment. In existing datasets, a number is added to
 the names unless **Overwrite existing files** is checked.
 
-* Functions which use other recordings or segmentations (e.g. ``morph_fsmri``) can't
-  run as nodes. If their results are saved and exportable, their nodes return these.
-  The same applies to functions which need the data of such functions.
-* Functions for groups or the whole project, e.g. grand averages, are not exported.
+* Functions which use other recordings with ``MEEG(...)`` become nodes of subjects. They
+  get all recordings of the subject in the dataset, and all of these get the same
+  result. Their saved results are not exported, since MNE-Pipeline-HD computes them for
+  each recording, which can depend on the order.
+* Functions for the whole project, e.g. comparisons of groups, become nodes of all
+  selected groups. Functions which load another project are not exported.
+* Nodes of subjects and all groups need a version of MNE-Nodes which provides them.
+  Otherwise, and for other functions which can't run as nodes, the nodes return saved
+  results which are exportable, also after you computed the data before them again. The
+  same applies to functions which need the data of such functions.
+* The selected groups become custom groups of MNE-Nodes, also in anonymized exports, and
+  functions for groups become nodes of groups. They need a version of MNE-Nodes which
+  provides ``current_group``. Files they write to the folder for grand averages are in
+  ``derivatives/hd_<project>/grand_averages``.
+* The basic functions for grand averages of evokeds, source estimates and label time
+  courses average the recordings of each subject first, so that all subjects count
+  equally. Turn off ``average_subjects`` to weight all recordings equally as
+  MNE-Pipeline-HD does.
+* If a function morphs to another segmentation, e.g. ``fsaverage``, this is exported as a
+  shared template.
 * If only some recordings have an empty-room recording, the nodes run without it.
 
 The selected event IDs become conditions of MNE-Nodes. Recordings with different event
@@ -267,8 +283,9 @@ The export includes:
   by MNE-Nodes for the same recordings. The ``dataset_description.json`` of an
   existing ``derivatives/mne-nodes`` folder is always kept.
 
-* The saved results checked in the dialog, in ``derivatives/mne-nodes``. Source morphs,
-  dipoles, label time courses, connectivity and grand averages can't be exported.
+* The saved results checked in the dialog, in ``derivatives/mne-nodes``. Dipoles,
+  connectivity and grand averages can't be exported, and label time courses only with the
+  Python API together with the functions.
 
 Plots are not copied. Missing optional
 events, T1 images or transforms are not generated. Missing original recordings

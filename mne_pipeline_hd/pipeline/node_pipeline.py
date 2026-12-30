@@ -16,7 +16,9 @@ from tempfile import TemporaryDirectory
 from mne_pipeline_hd.pipeline.pipeline_utils import logger
 
 
-def create_pipeline(bids_root, config, pipeline, functions, recordings, exported):
+def create_pipeline(
+    bids_root, config, pipeline, functions, recordings, exported, groups=None
+):
     """Write a pipeline file and mark exported results as results of its nodes.
 
     Parameters
@@ -33,6 +35,8 @@ def create_pipeline(bids_root, config, pipeline, functions, recordings, exported
         The recordings to select in the pipeline.
     exported : set of Path
         The files of results written by this export. The history of others is kept.
+    groups : dict | None
+        The BIDSPaths of the recordings of each group by its name.
 
     Returns
     -------
@@ -40,12 +44,15 @@ def create_pipeline(bids_root, config, pipeline, functions, recordings, exported
         The number of results mne-nodes accepts as up to date (``current``) and the
         names of nodes with other results (``other``).
     """
+    from mne_pipeline_hd.pipeline.node_plugin import saved_outputs
+
+    saved = saved_outputs(functions)
     nodes = [
         {
             "name": function.node,
             "sources": function.sources,
             # Data which later functions change is only saved in its last version.
-            "saved": function.results,
+            "saved": saved[function.node],
             "selects_condition": function.selects_condition,
         }
         for function in functions
@@ -55,8 +62,13 @@ def create_pipeline(bids_root, config, pipeline, functions, recordings, exported
         "config": str(config),
         "pipeline": str(pipeline),
         "nodes": nodes,
+        "subject_nodes": [f.node for f in functions if f.level == "subject"],
         "recordings": [path.basename for path in recordings],
         "exported": [str(path) for path in exported],
+        "groups": {
+            name: [path.basename for path in paths]
+            for name, paths in (groups or {}).items()
+        },
     }
     with TemporaryDirectory(prefix="mne-nodes-", ignore_cleanup_errors=True) as temp:
         settings = Path(temp) / "settings"
@@ -167,12 +179,28 @@ def _build(task):
     viewer.auto_layout_nodes()
     viewer._set_graph_state(GraphState.LOADED)
     ct.set_selected_recordings(recordings)
+    if task["groups"]:
+        # The dataset can have groups of other projects.
+        existing = ct.get("custom_groups")
+        names = {
+            (
+                f"{name} ({pipeline.stem})"
+                if existing.get(name, members) != members
+                else name
+            ): members
+            for name, members in task["groups"].items()
+        }
+        ct.set("custom_groups", {**existing, **names})
+        ct.set("group_by", "custom")
+        ct.set("selected_inputs", {**ct.get("selected_inputs"), "custom": list(names)})
     app.processEvents()
 
     history = viewer._history_nodes()
     exported = {Path(path) for path in task["exported"]}
     for report in inspect_selection_history(ct, history, recordings):
-        if report.exists:
+        # Those after nodes for subjects used other data, see node_plugin.result_nodes.
+        used = {entry["Node"] for entry in report.expected}
+        if report.exists and used.isdisjoint(task["subject_nodes"]):
             _write_history(report, exported)
     reports = inspect_selection_history(ct, history, recordings)
     viewer.store_graph()

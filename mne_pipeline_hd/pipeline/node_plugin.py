@@ -2,12 +2,15 @@
 
 Each function becomes a node, which runs the unchanged function, see ``node_runner``.
 The data it loads and saves, found in its source code, becomes the inputs and outputs of
-the node. Its parameters have the values of the active parameter preset. The nodes of
-functions which can't run for a single recording return their saved results instead.
+the node. Its parameters have the values of the active parameter preset. Functions
+using other recordings become nodes of subjects, those of groups nodes of groups and
+those of the whole project nodes of all groups. Nodes of functions which can't run in
+mne-nodes return their saved results instead.
 """
 
 import ast
 import builtins
+import importlib.util
 import inspect
 import json
 import os
@@ -20,19 +23,31 @@ from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
+import mne
 import numpy as np
 import pandas as pd
 from mne_nodes.backend.io import TypedJSONEncoder
 
 from mne_pipeline_hd.pipeline.bids_derivatives import (
     DERIVATIVES,
+    _anonymize,
     _load_meeg,
     _saved_path,
+    _SavedFSMRI,
+    _set_subject,
     export_derivatives,
 )
-from mne_pipeline_hd.pipeline.loading import FSMRI, MEEG
+from mne_pipeline_hd.pipeline.loading import FSMRI, MEEG, Group
 from mne_pipeline_hd.pipeline.mne_nodes_export import _parameter
-from mne_pipeline_hd.pipeline.node_runner import PER_TRIAL, SAVED_FOLDER, recording_key
+from mne_pipeline_hd.pipeline.node_runner import (
+    AVERAGE_SUBJECTS,
+    AVERAGED,
+    GROUP_RESULTS,
+    PER_TRIAL,
+    SAVED_FOLDER,
+    SEGMENTATIONS,
+    recording_key,
+)
 from mne_pipeline_hd.pipeline.pipeline_utils import QS, logger
 
 # Outputs of the input node of mne-nodes by data type. "recording" stands for the type
@@ -89,9 +104,22 @@ IO_FUNCTIONS = {
     "inverse": ("read_inverse_operator", "write_inverse_operator"),
     "stcs": ("read_source_estimate", "SourceEstimate.save"),
     "stcs_morphed": ("read_source_estimate", "SourceEstimate.save"),
+    "morph": ("read_source_morph", "SourceMorph.save"),
+    "ltc": ("hd_read_ltc", "hd_write_ltc"),
+    "grand_avg_evoked": ("read_evokeds", "write_evokeds"),
+    "grand_avg_stc": ("read_source_estimate", "SourceEstimate.save"),
+    "grand_avg_ltc": ("hd_read_ltc", "hd_write_ltc"),
 }
+# The data type of single recordings with the same files as each result of a group
+_GROUP_FILES = {
+    "grand_avg_evoked": "evoked",
+    "grand_avg_stc": "stcs",
+    "grand_avg_ltc": "ltc",
+}
+# Whether mne-nodes can run nodes per subject and once for all groups
+HAS_LEVELS = importlib.util.find_spec("mne_nodes.backend.run_levels") is not None
 # Names of the arguments for objects of the pipeline, see function_utils.get_arguments
-OBJECTS = ("meeg", "fsmri", "ct", "controller", "pr", "project")
+OBJECTS = ("meeg", "fsmri", "group", "ct", "controller", "pr", "project")
 _IGNORED_METHODS = {
     "plot_save",
     "load_json",
@@ -108,6 +136,7 @@ Written by the BIDS export of mne-pipeline-hd, which must be installed to run th
 """
 
 import mne
+import numpy as np
 from mne_pipeline_hd.pipeline.node_runner import NodeRunner
 
 _run = NodeRunner(__file__)
@@ -116,6 +145,17 @@ _run = NodeRunner(__file__)
 def hd_read_raw(path):
     """Read raw data saved by a node."""
     return mne.io.read_raw_fif(path, preload=True)
+
+
+def hd_read_ltc(path):
+    """Read the time courses of labels saved by a node."""
+    with np.load(path) as file:
+        return dict(file)
+
+
+def hd_write_ltc(path, data):
+    """Save the time courses of labels."""
+    np.savez(path, **data)
 '''
 
 
@@ -138,6 +178,28 @@ class HDFunction:
     reason: str | None = None
     # Outputs which no other selected function changes later, as for the saved files
     results: list[str] = field(default_factory=list)
+    # Segmentations it uses besides that of the recording, e.g. to morph to it
+    segmentations: list[str] = field(default_factory=list)
+    # Whether it loads other recordings, which are those of the same subject
+    uses_subject: bool = False
+
+    @property
+    def level(self):
+        """What its node runs for, the target of a function in mne-nodes."""
+        if self.uses_subject:
+            return "subject"
+        return {"Group": "group", "Other": "all"}.get(self.target, "file")
+
+    @property
+    def averages_subjects(self):
+        """Whether a node of groups can average the recordings of a subject first."""
+        # Custom functions can do this themselves.
+        return (
+            self.target == "Group"
+            and self.package is None
+            and bool(self.inputs)
+            and set(self.inputs) <= AVERAGED
+        )
 
     @property
     def node(self):
@@ -159,6 +221,14 @@ class HDFunction:
         return self.node
 
 
+def _is_call(node, *names):
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in names
+    )
+
+
 def _io_methods(cls):
     """Map the methods to load and save data to their data types."""
     parameters = dict.fromkeys(
@@ -175,7 +245,7 @@ def _io_methods(cls):
         erm="",
         sel_trials={},
         fsmri=SimpleNamespace(name=""),
-        pr=SimpleNamespace(data_path=os.curdir),
+        pr=SimpleNamespace(data_path=os.curdir, save_dir_averages=os.curdir),
         ct=None,
     )
     obj.init_paths()
@@ -190,13 +260,24 @@ def _io_methods(cls):
 class _DataFinder(ast.NodeVisitor):
     """Finds the data a function loads and saves with its current parameters."""
 
-    def __init__(self, module, objects, values, has_erm):
+    def __init__(self, module, objects, values, has_erm, target=None):
         self.module = module
+        self.target = target
+        # Functions defined in the function
+        self.local_functions = {}
+        self.other_recordings = False
         # Names of variables with a MEEG, FSMRI or the project
         self.objects = objects
         self.values = values
         self.has_erm = has_erm
-        self.methods = {"meeg": _io_methods(MEEG), "fsmri": _io_methods(FSMRI)}
+        self.methods = {
+            "meeg": _io_methods(MEEG),
+            "fsmri": _io_methods(FSMRI),
+            "group": _io_methods(Group),
+        }
+        self.segmentations = {}
+        # Loops over the recordings of a group, whose data is known
+        self.loops = set()
         self.inputs = {}
         self.outputs = {}
         self.enabled = True
@@ -259,33 +340,110 @@ class _DataFinder(ast.NodeVisitor):
 
     def visit_Attribute(self, node):
         text = ast.unparse(node)
-        if re.search(r"\b(all_(meeg|fsmri|groups)|sel_(meeg|fsmri|groups))$", text):
+        if re.search(r"\b(all|sel)_meeg$", text) and self._can_use_subject():
+            self.other_recordings = self.other_recordings or self.enabled
+        elif text.endswith(".sel_groups") and self.target == "Other":
+            pass  # The node gets the data of all selected groups.
+        elif re.search(r"\b(all|sel)_(meeg|fsmri|groups)$", text):
             self.unsupported("it uses other recordings or groups")
         self.generic_visit(node)
 
+    def _can_use_subject(self):
+        """Whether the node can get the data of all recordings of a subject."""
+        return HAS_LEVELS and self.target == "MEEG"
+
     def _kind(self, node):
-        """Return whether code is a MEEG or FSMRI object."""
+        """Return which object of the pipeline code is.
+
+        "segmentation" is a FSMRI which is not that of the recording.
+        """
         if isinstance(node, ast.Name):
             return self.objects.get(node.id)
         if isinstance(node, ast.Attribute) and node.attr == "fsmri":
             return "fsmri" if self._kind(node.value) == "meeg" else None
+        if _is_call(node, "MEEG") and (
+            "group" in self.objects.values() or self._can_use_subject()
+        ):
+            return "meeg"
+        if _is_call(node, "Group") and self.target == "Other":
+            return "group"
+        if _is_call(node, "FSMRI"):
+            return "segmentation"
         return None
+
+    def visit_FunctionDef(self, node):
+        # Its data is only known when it is called.
+        self.local_functions[node.name] = node
+
+    def visit_Assign(self, node):
+        self.visit(node.value)
+        kind = self._kind(node.value)
+        for target in node.targets:
+            if isinstance(target, ast.Name) and (kind or target.id in self.objects):
+                self.objects = {**self.objects, target.id: kind}
+            self.visit(target)
+
+    def visit_For(self, node):
+        """Find the data of ``for data, meeg in group.load_items(...)``."""
+        call = node.iter
+        if (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "load_items"
+            and self._kind(call.func.value) == "group"
+        ):
+            names = ("obj_type", "data_type")
+            arguments = dict(zip(names, call.args))
+            arguments |= {k.arg: k.value for k in call.keywords}
+            try:
+                values = {k: self.evaluate(v) for k, v in arguments.items()}
+            except Exception:  # noqa: BLE001
+                self.unsupported(f"the data in {ast.unparse(call)} is unknown")
+                values = {}
+            self.loops.add(call)
+            obj, key = node.target, values.get("data_type")
+            if key is not None:
+                self.add_input(key)
+                obj = obj.elts[1] if isinstance(obj, ast.Tuple) else None
+            if isinstance(obj, ast.Name):
+                kind = values.get("obj_type", "MEEG").lower()
+                self.objects = {**self.objects, obj.id: kind}
+        self.generic_visit(node)
 
     def visit_Call(self, node):
         for child in (*node.args, *node.keywords):
             self.visit(child)
         self.visit(node.func)
         if isinstance(node.func, ast.Name):
-            if node.func.id in ("MEEG", "Group"):
+            if self._kind(node) == "segmentation":
+                try:
+                    self.segmentations[self.evaluate(node.args[0])] = True
+                except Exception:  # noqa: BLE001
+                    self.unsupported("it uses unknown segmentations")
+            elif _is_call(node, "Controller"):
+                # Other branches can be for other projects.
+                if self.enabled:
+                    self.unsupported("it uses another project")
+            elif _is_call(node, "MEEG", "Group") and self._kind(node) is None:
                 self.unsupported("it uses other recordings or groups")
-            elif node.func.id == "FSMRI":
-                self.unsupported("it uses other segmentations")
-            self._visit_helper(node)
+            elif _is_call(node, "MEEG") and self._can_use_subject():
+                self.other_recordings = self.other_recordings or self.enabled
+            if node.func.id in self.local_functions:
+                self._visit_local_function(node)
+            else:
+                self._visit_helper(node)
             return
         kind = self._kind(getattr(node.func, "value", None))
+        if kind == "segmentation":
+            # Its source space is exported with the plugin.
+            if node.func.attr not in ("load_source_space", "get_labels"):
+                self.unsupported("it uses other segmentations")
+            return
         if kind not in self.methods or not isinstance(node.func, ast.Attribute):
             return
         method = node.func.attr
+        if method == "load_items" and node in self.loops:
+            return
         if method == "get_trial_epochs":
             self.add_input("epochs")
         elif method == "load_info":
@@ -307,6 +465,23 @@ class _DataFinder(ast.NodeVisitor):
         elif method.startswith(("load", "save")) and method not in _IGNORED_METHODS:
             self.unsupported(f"{method} is not supported")
 
+    def _visit_local_function(self, node):
+        """Find the data of a function defined in the function."""
+        function = self.local_functions[node.func.id]
+        names = [argument.arg for argument in function.args.args]
+        arguments = dict(zip(names, node.args))
+        arguments |= {k.arg: k.value for k in node.keywords if k.arg}
+        kinds = {name: self._kind(value) for name, value in arguments.items()}
+        call = function, tuple(sorted((k, str(v)) for k, v in kinds.items()))
+        if call in self.visited:
+            return
+        self.visited.add(call)
+        previous = self.objects
+        self.objects = {**previous, **kinds}
+        for statement in function.body:
+            self.visit(statement)
+        self.objects = previous
+
     def _visit_helper(self, node):
         """Follow objects of the pipeline which are passed to other functions."""
         helper = getattr(self.module, node.func.id, None)
@@ -325,9 +500,10 @@ class _DataFinder(ast.NodeVisitor):
             kind = self._kind(value) if isinstance(value, ast.AST) else None
             if kind is not None:
                 objects[name] = kind
-        if not objects or helper in self.visited:
+        call = helper, tuple(sorted(objects.items()))
+        if not objects or call in self.visited:
             return
-        self.visited.add(helper)
+        self.visited.add(call)
         previous = self.module, self.objects, self.values
         values = {}
         for name, value in bound.arguments.items():
@@ -351,6 +527,14 @@ class _DataFinder(ast.NodeVisitor):
         self.values = {k: v for k, v in values.items() if k not in changed}
         for statement in tree.body:
             self.visit(statement)
+
+
+def _is_replaced(function, name):
+    """Return whether a function sets an argument itself before it uses it."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+    uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == name]
+    first = min(uses, key=lambda n: (n.lineno, n.col_offset), default=None)
+    return first is None or isinstance(first.ctx, ast.Store)
 
 
 def _values(project, function):
@@ -377,6 +561,8 @@ def _values(project, function):
             values[name] = QS().value(name)
         elif argument.default is not inspect.Parameter.empty:
             values[name] = argument.default
+        elif _is_replaced(function, name):
+            values[name] = None
         elif name in project.ct.default_settings["qsettings"]:
             values[name] = project.ct.default_settings["qsettings"][name]
         else:
@@ -387,22 +573,42 @@ def _values(project, function):
 def _analyze(project, name, has_erm):
     """Return a function with its data, or raise a ValueError if it has none."""
     row = project.ct.pd_funcs.loc[name]
-    if row["target"] not in ("MEEG", "FSMRI"):
-        raise ValueError("it runs for groups or the whole project")
+    targets = ("MEEG", "FSMRI", "Group", *(("Other",) if HAS_LEVELS else ()))
+    if row["target"] not in targets:
+        raise ValueError("it runs for the whole project")
     function = getattr(import_module(row["module"]), name)
     parameters = _values(project, function)
     objects = [n for n in inspect.signature(function).parameters if n in OBJECTS]
+    if row["target"] == "Group" and "group" not in objects:
+        raise ValueError("it doesn't get a group")
     kind = row["target"].lower()
-    finder = _DataFinder(None, {}, {}, has_erm)
+    finder = _DataFinder(None, {}, {}, has_erm, row["target"])
+    # Conditions can depend on the name of the project.
+    stand_in = SimpleNamespace(name=project.name, p_preset=project.p_preset)
+    stand_ins = {"pr": stand_in, "project": stand_in}
+    stand_ins |= dict.fromkeys(("ct", "controller"), SimpleNamespace(pr=stand_in))
     finder.find(
-        function, {n: kind for n in objects if n in ("meeg", "fsmri")}, parameters
+        function,
+        {n: kind for n in objects if n in ("meeg", "fsmri", "group")},
+        {**parameters, **{n: stand_ins[n] for n in objects if n in stand_ins}},
     )
     inputs = finder.inputs
     if row["target"] == "FSMRI":
         inputs["subject"] = True
     if "erm" in inputs and not has_erm:
         inputs["erm"] = False
-    if not inputs or not (finder.outputs or row["tab"] == "Plot"):
+    # Functions of groups can also write other files, e.g. tables.
+    of_groups = row["target"] in ("Group", "Other")
+    has_results = finder.outputs or row["tab"] == "Plot" or of_groups
+    if finder.other_recordings and PER_TRIAL & {*inputs, *finder.outputs}:
+        finder.unsupported("it uses other recordings or groups")
+    if row["target"] == "Other" and (finder.outputs or GROUP_RESULTS & set(inputs)):
+        finder.unsupported("it uses or saves results of several groups")
+    if finder.reason is None and of_groups:
+        unknown = {*inputs, *finder.outputs} - {*IO_FUNCTIONS, *DATASET_PORTS}
+        if unknown:
+            finder.unsupported(f"nodes can't save {', '.join(sorted(unknown))}")
+    if not inputs or not has_results:
         raise ValueError(
             finder.reason or "it doesn't load and save data in a supported way"
         )
@@ -417,6 +623,8 @@ def _analyze(project, name, has_erm):
         inputs,
         list(finder.outputs),
         reason=finder.reason,
+        segmentations=[name for name in finder.segmentations if name],
+        uses_subject=finder.other_recordings and finder.reason is None,
     )
 
 
@@ -448,6 +656,51 @@ def _with_erm(project, names):
     return [project.meeg_to_erm.get(name) not in (None, "None") for name in names]
 
 
+def _run_order(functions):
+    """Sort functions by the data they need.
+
+    Custom functions are listed after all basic ones, e.g. a function to find events
+    after the one which uses them. So they are moved behind the last function which
+    computes data they load or replace. Basic functions keep their order.
+    """
+    # Functions of segmentations run first and those of groups later, see RunController.
+    groups = [
+        [f for f in functions if f.target == target]
+        for target in ("FSMRI", "MEEG", "Group", "Other")
+    ]
+    return [function for group in groups for function in _insert_custom(group)]
+
+
+def _insert_custom(functions):
+    """Insert custom functions between basic ones, see ``_run_order``."""
+    ordered = [f for f in functions if f.package is None]
+    custom = [f for f in functions if f.package is not None]
+
+    def waits(function, other):
+        """Return whether a custom function runs after another one."""
+        earlier = custom.index(other) < custom.index(function)
+        if earlier and set(function.outputs) & set(other.outputs):
+            return True
+        # Two functions changing the same data keep their order.
+        return any(
+            earlier or key not in function.outputs or key not in other.inputs
+            for key in set(function.inputs) & set(other.outputs)
+        )
+
+    while custom:
+        function = next(
+            (f for f in custom if not any(waits(f, o) for o in custom if o is not f)),
+            custom[0],
+        )
+        needed = {*function.inputs, *function.outputs}
+        position = max(
+            (i for i, f in enumerate(ordered, 1) if needed & set(f.outputs)), default=0
+        )
+        ordered.insert(position, function)
+        custom.remove(function)
+    return ordered
+
+
 def selected_nodes(project, recordings=None):
     """Convert the selected functions of a project to connected nodes.
 
@@ -474,16 +727,15 @@ def selected_nodes(project, recordings=None):
     has_erm = bool(with_erm) and all(with_erm)
     table = project.ct.pd_funcs
     selected = [name for name in table.index if name in project.sel_functions]
-    # Functions of segmentations run first, see RunController.
-    selected.sort(key=lambda name: table.loc[name, "target"] != "FSMRI")
     analyzed, skipped, last = [], {}, {}
     for name in selected:
         try:
             analyzed.append(_analyze(project, name, has_erm))
         except ValueError as error:
             skipped[name] = str(error)
-            continue
-        last.update(dict.fromkeys(analyzed[-1].outputs, name))
+    analyzed = _run_order(analyzed)
+    for function in analyzed:
+        last.update(dict.fromkeys(function.outputs, function.name))
     functions, sources, unavailable = [], {}, {}
     for function in analyzed:
         function.results = [
@@ -526,12 +778,42 @@ def selected_nodes(project, recordings=None):
 
 
 def result_nodes(functions):
-    """Return the node which computes each data type last, as for DERIVATIVES."""
+    """Return the node which computes each data type last, as for DERIVATIVES.
+
+    Results of functions using all recordings of a subject are left out. In
+    mne-pipeline-hd, each recording has its own, which can depend on the order in which
+    they were computed. In mne-nodes, all recordings share one.
+    """
     return {
         key: function.output_node(key)
         for function in functions
+        if not function.uses_subject
         for key in function.results
     }
+
+
+def saved_outputs(functions):
+    """Return the outputs to save of each function, by the name of its node.
+
+    Besides the final results, these are the data used by nodes which run for something
+    else or in a later loop over the recordings, since they load it from files.
+    """
+    saved = {
+        f.node: list(f.outputs if f.target == "Group" else f.results) for f in functions
+    }
+    stages = {}
+    for function in functions:
+        sources = [source for source in function.sources.values() if source[0]]
+        of_subject = function.level == "subject"
+        stage = max((stages[node] + of_subject for node, _ in sources), default=0)
+        if of_subject:
+            # Nodes after it run in the next loop.
+            stage += 1
+        stages[function.node] = stage
+        for node, key in sources:
+            if function.level != "file" or stages[node] != stage or of_subject:
+                saved[node] = list(dict.fromkeys([*saved[node], key]))
+    return saved
 
 
 def _parameter_config(project, name, value):
@@ -579,6 +861,16 @@ def _ports(function, keys, apply_proj, *, inputs):
                 port["read_kwargs"] = {"proj": bool(apply_proj)}
             if key in ("stcs", "stcs_morphed"):
                 port["write_kwargs"] = {"ftype": "h5"}
+        elif key in _GROUP_FILES:
+            derivative = DERIVATIVES[_GROUP_FILES[key]]
+            port["read"], port["write"] = IO_FUNCTIONS[key]
+            port["suffix"] = derivative.suffix
+            port["extension"] = derivative.extension
+            if key == "grand_avg_stc":
+                port["write_kwargs"] = {"ftype": "h5"}
+        of_groups = function.target in ("Group", "Other")
+        if inputs and of_groups and key in PER_TRIAL | GROUP_RESULTS:
+            port["all_conditions"] = True
         ports[key] = port
     return ports
 
@@ -592,7 +884,15 @@ def _node_config(project, function):
     }
     if function.selects_condition:
         parameters["condition"] = {"gui": "ConditionGui", "default": []}
+    if function.averages_subjects:
+        parameters[AVERAGE_SUBJECTS] = {
+            "gui": "BoolGui",
+            "default": True,
+            "description": "Average the recordings of each subject first, so that all "
+            "subjects count equally. mne-pipeline-hd didn't do this.",
+        }
     return {
+        "target": function.level,
         "inputs": _ports(function, function.inputs, apply_proj, inputs=True),
         "parameters": parameters,
         "outputs": _ports(function, function.outputs, apply_proj, inputs=False),
@@ -652,6 +952,22 @@ def write_plugin(
         The configuration file of the plugin.
     """
     folder.mkdir(parents=True)
+    morph_to = project.parameters[project.p_preset].get("morph_to")
+    if morph_to in mri_folders:
+        # The segmentation has another name in the dataset.
+        for function in functions:
+            if "morph_to" in function.parameters:
+                function.parameters["morph_to"] = mri_folders[morph_to]
+    for mri in {mri for function in functions for mri in function.segmentations}:
+        path = Path(_SavedFSMRI(mri, project.ct).io_dict["src"]["path"])
+        if path.is_file():
+            src = mne.read_source_spaces(path)
+            _set_subject(src, mri_folders.get(mri, mri))
+            if daysback is not None:
+                _anonymize(src, daysback)
+            target = folder / SEGMENTATIONS / f"{mri_folders.get(mri, mri)}-src.fif"
+            target.parent.mkdir(exist_ok=True)
+            src.save(target)
     states = {}
     for recording, path in recordings.items():
         key = recording_key(path)
@@ -672,13 +988,17 @@ def write_plugin(
     settings = {
         "name": name or "",
         "preset": project.p_preset,
-        "parameters": project.parameters[project.p_preset],
+        "parameters": {
+            **project.parameters[project.p_preset],
+            "morph_to": mri_folders.get(morph_to, morph_to),
+        },
         "recordings": states,
         "has_erm": all(_with_erm(project, recordings)),
         "functions": {
             function.name: {
                 "name": function.name,
                 "target": function.target,
+                "level": function.level,
                 "module": function.module,
                 "package": function.package,
                 "objects": function.objects,
@@ -698,6 +1018,7 @@ def write_plugin(
     for function in functions:
         arguments = [*function.inputs, *function.parameters]
         arguments += ["condition"] if function.selects_condition else []
+        arguments += [AVERAGE_SUBJECTS] if function.averages_subjects else []
         signature = ", ".join(f"{argument}=None" for argument in arguments)
         original = getattr(import_module(function.module), function.name)
         doc = inspect.getdoc(original) or f"Run {function.name} of mne-pipeline-hd."
@@ -740,6 +1061,7 @@ def write_plugin(
     config["hd_read_raw"] = {
         "parameters": {"path": {"gui": "PathGui", "default": ""}},
     }
+    config["hd_read_ltc"] = config["hd_write_ltc"] = config["hd_read_raw"]
     config |= {f.node: _node_config(project, f) for f in functions}
     (folder / f"{folder.name}.py").write_text(script, encoding="utf-8")
     for file, content in (("config", config), ("project", settings)):

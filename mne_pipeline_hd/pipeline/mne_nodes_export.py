@@ -158,6 +158,10 @@ def _parameter(name: str, row: dict[str, str]) -> dict:
         options.get("options"), list
     ):
         raise ValueError(f"parameter {name!r} requires a list of options")
+    if gui == "ComboGui" and None in options["options"]:
+        # mne-nodes has a button for None instead.
+        names = [option for option in options["options"] if option is not None]
+        options |= {"options": names, "none_select": True}
     if default is None:
         if not options.get("none_select"):
             raise ValueError(f"parameter {name!r} has no usable default")

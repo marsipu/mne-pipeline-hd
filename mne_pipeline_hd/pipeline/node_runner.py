@@ -1,8 +1,9 @@
 """Run functions of mne-pipeline-hd unchanged as nodes of mne-nodes.
 
-A function gets a real ``MEEG`` or ``FSMRI`` object. Only its methods to load and save
-data are replaced: data is loaded from the inputs of the node, and saved data becomes
-its outputs. The settings of a recording, e.g. its selected event IDs, are read from the
+A function gets a real ``MEEG``, ``FSMRI`` or ``Group`` object. Only the methods to load
+and save data are replaced: data is loaded from the inputs of the node, and saved data
+becomes its outputs. Other files of groups, e.g. tables, are written to a folder in the
+derivatives. The settings of a recording, e.g. its selected event IDs, are read from the
 file ``<plugin>_project.json`` written with the plugin, see ``node_plugin``.
 """
 
@@ -18,6 +19,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import mne
+import numpy as np
 import pandas as pd
 from mne_nodes.backend.io import type_json_hook
 
@@ -26,9 +28,14 @@ try:
 except ImportError:
     # Not in released versions of mne-nodes yet, see _current_call.
     current_condition = current_recording = None
+try:
+    from mne_nodes import average_subjects, current_group
+except ImportError:
+    # Nodes of groups need a newer version, see NodeRunner._run_group.
+    average_subjects = current_group = None
 
 from mne_pipeline_hd.pipeline.bids_derivatives import DERIVATIVES, _node_label
-from mne_pipeline_hd.pipeline.loading import FSMRI, MEEG
+from mne_pipeline_hd.pipeline.loading import FSMRI, MEEG, Group
 
 # Data with one item per trial, which is one result per condition in mne-nodes
 TRIAL_LISTS = {
@@ -40,10 +47,18 @@ TRIAL_LISTS = {
 }
 TRIAL_DICTS = {"stcs", "stcs_morphed", "ecd", "ltc", "src_con"}
 PER_TRIAL = TRIAL_LISTS | TRIAL_DICTS
+# Results of groups, which are a dict of trials, too
+GROUP_RESULTS = {"grand_avg_evoked", "grand_avg_stc", "grand_avg_ltc"}
+# Data which can be averaged over the recordings of a subject
+AVERAGED = {"evoked", "stcs", "stcs_morphed", "ltc"}
+# Parameter of the nodes of groups
+AVERAGE_SUBJECTS = "average_subjects"
 # The name of all trials in mne-nodes, if a node has no conditions selected
 ALL_TRIALS = "all"
 # Results in the folder of the plugin, for functions which can't run as nodes
 SAVED_FOLDER = "saved"
+# Source spaces of segmentations in the folder of the plugin, which are morphed to
+SEGMENTATIONS = "segmentations"
 
 
 def recording_key(path):
@@ -79,11 +94,45 @@ class _FSMRI(FSMRI):
 
 
 def _copy(data):
+    if type(data) is dict:
+        return {key: _copy(value) for key, value in data.items()}
     return data.copy() if hasattr(data, "copy") else deepcopy(data)
 
 
+def _average(items):
+    """Average the data of one trial from several recordings of a subject."""
+    first = items[0]
+    if isinstance(first, mne.Evoked):
+        average = mne.grand_average(items)
+        average.comment = first.comment
+        return average
+    if isinstance(first, dict):
+        return {key: np.mean([item[key] for item in items], axis=0) for key in first}
+    average = first.copy()
+    average.data = np.mean([item.data for item in items], axis=0)
+    return average
+
+
+def _keep_shared_projs(cov, recordings):
+    """Remove projections from a covariance which not all recordings have.
+
+    It has those of the first recording. MNE-Python would apply them to the others in
+    addition to their own, which removes too much of their data.
+    """
+    others = [
+        value["projs"]
+        for inputs in recordings
+        for value in inputs.values()
+        if isinstance(value, mne.Covariance)
+    ]
+    cov["projs"] = [p for p in cov["projs"] if all(p in projs for projs in others)]
+
+
 class _NodeIO:
-    """Replaces the files of the data objects of one call."""
+    """Replaces the files of the data objects of one call.
+
+    ``trial`` is that of the data in ``inputs``, or None for a dict of all trials.
+    """
 
     def __init__(self, inputs, state, apply_proj, trial, folder):
         self.inputs = inputs
@@ -122,7 +171,12 @@ class _NodeIO:
         if data is None:
             raise FileNotFoundError(f"The input {key} of the node is not connected.")
         data = _copy(data)
-        if key in TRIAL_LISTS and not isinstance(data, list):
+        if self.trial is None and key in PER_TRIAL:
+            if key in TRIAL_LISTS:
+                for trial, item in data.items():
+                    item.comment = trial
+                data = list(data.values())
+        elif key in TRIAL_LISTS and not isinstance(data, list):
             data = [data]
         elif key in TRIAL_DICTS:
             data = {self.trial: data}
@@ -239,9 +293,17 @@ class NodeRunner:
             "together with this plugin, so its settings are unknown."
         )
 
-    def _controller(self, state, parameters, folder, inputs):
-        """Return a stand-in with the settings of one recording."""
-        name, mri = state["name"], inputs.get("subject") or state.get("mri")
+    def _controller(self, states, parameters, folder, mri):
+        """Return a stand-in with the settings of the recordings.
+
+        ``mri`` replaces the segmentation of the recordings, if it is given.
+        """
+        names = [state["name"] for state in states]
+        mris = {state["name"]: mri or state.get("mri") for state in states}
+
+        def setting(key, default):
+            return {s["name"]: s.get(key, default) or default for s in states}
+
         # Results of earlier calls never exist here, so nothing is skipped.
         settings = {
             "overwrite": True,
@@ -260,17 +322,19 @@ class NodeRunner:
             data_path=str(folder),
             figures_path=str(folder),
             plot_files={},
-            all_meeg=[name],
-            sel_meeg=[name],
+            all_meeg=names,
+            sel_meeg=names,
             all_erm=[],
             all_groups={},
-            all_fsmri=[mri],
-            meeg_to_erm={name: "empty_room" if self.project["has_erm"] else None},
-            meeg_to_fsmri={name: mri},
-            meeg_bad_channels={name: state["bad_channels"]},
-            meeg_event_id={name: state.get("event_id", {})},
-            sel_event_id={name: state.get("sel_event_id", {})},
-            meeg_ica_exclude={name: state["ica_exclude"] or []},
+            all_fsmri=list(dict.fromkeys(mris.values())),
+            meeg_to_erm=dict.fromkeys(
+                names, "empty_room" if self.project["has_erm"] else None
+            ),
+            meeg_to_fsmri=mris,
+            meeg_bad_channels=setting("bad_channels", []),
+            meeg_event_id=setting("event_id", {}),
+            sel_event_id=setting("sel_event_id", {}),
+            meeg_ica_exclude=setting("ica_exclude", []),
             save=lambda *_args, **_kwargs: None,
         )
         return SimpleNamespace(
@@ -280,6 +344,202 @@ class NodeRunner:
             get_setting=lambda key: settings.get(key),
             pd_funcs=pd.DataFrame({"func_args": []}),
         )
+
+    def _run_group(self, name, function, inputs, arguments):
+        """Run a function with a group, whose recordings load the inputs."""
+        if current_group is None:
+            raise RuntimeError(
+                "The nodes of groups of mne-pipeline-hd need a newer version of "
+                "mne-nodes."
+            )
+        from mne_nodes.backend.conditions import ConditionResults
+
+        name_and_recordings = current_group()
+        if name_and_recordings is None:
+            raise RuntimeError("This node only runs for groups in a pipeline.")
+        group_name, recordings = name_and_recordings
+        average = arguments.pop(AVERAGE_SUBJECTS, False)
+        states, data = self._group_data(function, recordings, inputs, average)
+        with TemporaryDirectory(prefix="hd-node-", ignore_cleanup_errors=True) as temp:
+            ct = self._controller(states, arguments, temp, None)
+            ct.pr.all_groups = {group_name: [state["name"] for state in states]}
+            ct.pr.save_dir_averages = self._averages_folder(recordings)
+            apply_proj = self.project["parameters"].get("apply_proj")
+            io = _NodeIO(
+                {k: dict(v) for k, v in inputs.items() if k in GROUP_RESULTS},
+                {},
+                apply_proj,
+                None,
+                temp,
+            )
+            self._attach_members(ct, states, data, temp, io)
+            group = Group(group_name, ct)
+            trials = [
+                trial
+                for key, value in inputs.items()
+                if key in PER_TRIAL | GROUP_RESULTS
+                for trial in value
+            ]
+            if trials:
+                group.sel_trials = dict.fromkeys(trials)
+            self._call_function(function, arguments, ct, group=group)
+        results = [ConditionResults(io.saved[key]) for key in function["outputs"]]
+        if not results:
+            return io.figures or None
+        return tuple(results) if len(results) > 1 else results[0]
+
+    def _averages_folder(self, recordings):
+        """Return the folder for files which functions of groups write themselves."""
+        derivatives = recordings[0].root / "derivatives"
+        folder = derivatives / self.folder.name / "grand_averages"
+        folder.mkdir(parents=True, exist_ok=True)
+        return str(folder)
+
+    def _call_function(self, function, arguments, ct, **objects):
+        """Call a function with its parameters and objects of the pipeline."""
+        objects |= {"ct": ct, "controller": ct, "pr": ct.pr, "project": ct.pr}
+        arguments |= {key: objects[key] for key in function["objects"]}
+        module = self._module(function["module"], function["package"])
+        getattr(module, function["name"])(**arguments)
+
+    def _attach_members(self, ct, states, data, folder, group_io=None):
+        """Let the objects of several recordings load their inputs.
+
+        Returns the ``_NodeIO`` of each recording by its name.
+        """
+        apply_proj = self.project["parameters"].get("apply_proj")
+        members = {
+            state["name"]: _NodeIO(data[state["name"]], state, apply_proj, None, folder)
+            for state in states
+        }
+        by_mri = {state["mri"]: members[state["name"]] for state in states}
+
+        def attach(obj):
+            if isinstance(obj, Group):
+                if group_io is not None:
+                    files = obj.load_json, obj.save_json, obj.remove_json
+                    group_io.attach(obj)
+                    obj.load_json, obj.save_json, obj.remove_json = files
+            elif isinstance(obj, MEEG):
+                members[obj.name].attach(obj)
+                obj.load_info = lambda: _copy(members[obj.name].inputs["info"])
+            elif obj.name in by_mri:
+                by_mri[obj.name].attach(obj)
+            elif obj.name is not None:
+                self._attach_segmentation(obj)
+
+        ct.attach_io = attach
+        return members
+
+    def _run_subject(self, function, inputs, arguments):
+        """Run a function which uses all recordings of a subject once for them.
+
+        Each recording has the data of the inputs, so the result does not depend on the
+        recording the function runs for.
+        """
+        recordings = current_group().recordings
+        states, data = self._group_data(function, recordings, inputs, False)
+        with TemporaryDirectory(prefix="hd-node-", ignore_cleanup_errors=True) as temp:
+            ct = self._controller(states, arguments, temp, None)
+            io = self._attach_members(ct, states, data, temp)[states[0]["name"]]
+            meeg = MEEG(states[0]["name"], ct)
+            self._call_function(function, arguments, ct, meeg=meeg)
+        results = [io.result(key) for key in function["outputs"]]
+        for result in results:
+            if isinstance(result, mne.Covariance):
+                _keep_shared_projs(result, data.values())
+        if not results:
+            return io.figures or None
+        return tuple(results) if len(results) > 1 else results[0]
+
+    def _run_all_groups(self, function, inputs, arguments):
+        """Run a function of the project, which loads the data of several groups."""
+        names = dict.fromkeys(
+            name
+            for port, value in inputs.items()
+            for groups in (value.values() if port in PER_TRIAL else [value])
+            for name in groups
+        )
+        states, data, all_groups = {}, {}, {}
+        for name in names:
+            members = {
+                port: (
+                    {
+                        trial: groups[name]
+                        for trial, groups in value.items()
+                        if name in groups
+                    }
+                    if port in PER_TRIAL
+                    else value[name]
+                )
+                for port, value in inputs.items()
+            }
+            items = [
+                item
+                for port, value in members.items()
+                for item in (value.values() if port in PER_TRIAL else [value])
+            ]
+            recordings = {p.basename: p for item in items for p in item.recordings}
+            group_states, group_data = self._group_data(
+                function, list(recordings.values()), members, False
+            )
+            # A group has the conditions of its first recording in mne-pipeline-hd.
+            trials = [t for p in PER_TRIAL & set(members) for t in members[p]]
+            for state in group_states:
+                if trials:
+                    state["sel_event_id"] = dict.fromkeys(trials)
+                states[state["name"]] = state
+                data.setdefault(state["name"], {}).update(group_data[state["name"]])
+            # Groups with the name of another project's group are renamed in the export.
+            name = name.removesuffix(f" ({self.folder.name})")
+            all_groups[name] = [state["name"] for state in group_states]
+        with TemporaryDirectory(prefix="hd-node-", ignore_cleanup_errors=True) as temp:
+            ct = self._controller(list(states.values()), arguments, temp, None)
+            ct.pr.all_groups = all_groups
+            ct.pr.sel_groups = list(all_groups)
+            ct.pr.save_dir_averages = self._averages_folder(current_group().recordings)
+            self._attach_members(ct, list(states.values()), data, temp)
+            self._call_function(function, arguments, ct)
+
+    def _group_data(self, function, recordings, inputs, average):
+        """Return the states and the inputs of each recording of a group.
+
+        With ``average``, a subject only has one recording with its averaged data.
+        """
+        paths = {recording_key(path): path for path in recordings}
+        states = {key: self._state(key, function) for key in paths}
+        data = {key: {} for key in paths}
+        first = {}
+        for key, path in paths.items():
+            first.setdefault(path.subject, key)
+        for port, value in inputs.items():
+            if port in GROUP_RESULTS:
+                continue
+            per_trial = port in PER_TRIAL
+            for trial, items in (value if per_trial else {None: value}).items():
+                if average:
+                    subjects = list(dict.fromkeys(p.subject for p in items.recordings))
+                    keys = [first[subject] for subject in subjects]
+                    items = average_subjects(items, _average)
+                else:
+                    keys = [recording_key(path) for path in items.recordings]
+                for key, item in zip(keys, items, strict=True):
+                    if per_trial:
+                        data[key].setdefault(port, {})[trial] = item
+                    else:
+                        data[key][port] = item
+        # Recordings without any data, e.g. after errors, are left out.
+        used = [key for key in paths if data[key]]
+        for key in used:
+            trials = [t for p in PER_TRIAL & set(data[key]) for t in data[key][p]]
+            if trials:
+                states[key]["sel_event_id"] = dict.fromkeys(trials)
+        return [states[k] for k in used], {states[k]["name"]: data[k] for k in used}
+
+    def _attach_segmentation(self, fsmri):
+        """Let another segmentation load its source space exported with the plugin."""
+        path = self.folder / SEGMENTATIONS / f"{fsmri.name}-src.fif"
+        fsmri.load_source_space = lambda: mne.read_source_spaces(path)
 
     def _load_saved(self, recording, trial, key, node, state):
         """Return a result which was exported together with the plugin."""
@@ -321,6 +581,21 @@ class NodeRunner:
     def __call__(self, name, arguments):
         """Run a function with the arguments of its node."""
         function = self.project["functions"][name]
+        if function["target"] == "Group":
+            inputs = {key: arguments.pop(key, None) for key in function["inputs"]}
+            inputs = {key: data for key, data in inputs.items() if data is not None}
+            if "n_jobs" in arguments and arguments["n_jobs"] is None:
+                arguments["n_jobs"] = -1
+            return self._run_group(name, function, inputs, arguments)
+        # Plugins of earlier exports have no level.
+        if function.get("level") in ("subject", "all"):
+            inputs = {key: arguments.pop(key, None) for key in function["inputs"]}
+            inputs = {key: data for key, data in inputs.items() if data is not None}
+            if "n_jobs" in arguments and arguments["n_jobs"] is None:
+                arguments["n_jobs"] = -1
+            if function["level"] == "subject":
+                return self._run_subject(function, inputs, arguments)
+            return self._run_all_groups(function, inputs, arguments)
         recording, condition = _current_call()
         condition = arguments.pop("condition", None) or condition
         inputs = {key: arguments.pop(key, None) for key in function["inputs"]}
@@ -338,7 +613,7 @@ class NodeRunner:
             ]
             return tuple(results) if len(results) > 1 else results[0]
         with TemporaryDirectory(prefix="hd-node-", ignore_cleanup_errors=True) as temp:
-            ct = self._controller(state, arguments, temp, inputs)
+            ct = self._controller([state], arguments, temp, inputs.get("subject"))
             io = _NodeIO(
                 inputs,
                 state,
@@ -347,6 +622,13 @@ class NodeRunner:
                 temp,
             )
             mri = ct.pr.meeg_to_fsmri[state["name"]]
+
+            def attach(obj):
+                # Others are attached below.
+                if isinstance(obj, FSMRI) and obj.name not in (None, mri):
+                    self._attach_segmentation(obj)
+
+            ct.attach_io = attach
             if mri is not None:
                 fsmri = _FSMRI(mri, ct)
                 io.attach(fsmri)
@@ -365,11 +647,7 @@ class NodeRunner:
                 if condition is not None:
                     selected = obj.sel_trials.get(trial, condition.query or None)
                     obj.sel_trials = {trial: selected}
-            objects = {"meeg": obj, "fsmri": obj, "ct": ct, "controller": ct}
-            objects |= {"pr": ct.pr, "project": ct.pr}
-            arguments |= {key: objects[key] for key in function["objects"]}
-            module = self._module(function["module"], function["package"])
-            getattr(module, function["name"])(**arguments)
+            self._call_function(function, arguments, ct, meeg=obj, fsmri=obj)
         results = [io.result(key) for key in function["outputs"]]
         if not results:
             return io.figures or None

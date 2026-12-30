@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mne
+import numpy as np
 from mne.minimum_norm import (
     InverseOperator,
     read_inverse_operator,
@@ -57,6 +58,13 @@ def _read_stcs(paths, _meeg):
     }
 
 
+def _read_ltcs(paths, _meeg):
+    return {
+        trial: {label: np.load(path) for label, path in labels.items()}
+        for trial, labels in paths.items()
+    }
+
+
 def _write_raw(path, raw):
     raw.save(path, fmt=raw.orig_format)
     raw.close()
@@ -75,6 +83,8 @@ class Derivative:
     write: Callable
     # Whether it belongs to the FreeSurfer segmentation of a recording
     from_mri: bool = False
+    # Whether only nodes of an exported plugin can load it
+    plugin_only: bool = False
 
 
 def _raw(name, node):
@@ -213,7 +223,25 @@ DERIVATIVES = {
         write_inverse_operator,
     ),
     "stcs": _stcs("Source estimates", "make_source_estimate"),
+    "morph": Derivative(
+        "Source morph",
+        "compute_source_morph",
+        "morph",
+        ".h5",
+        lambda path, _: mne.read_source_morph(path),
+        lambda path, morph: morph.save(path),
+    ),
     "stcs_morphed": _stcs("Morphed source estimates", "SourceMorph.apply"),
+    # A dict of arrays with the data and times of each label
+    "ltc": Derivative(
+        "Label time courses",
+        "label_time_course",
+        "ltc",
+        ".npz",
+        _read_ltcs,
+        lambda path, ltc: np.savez(path, **ltc),
+        plugin_only=True,
+    ),
 }
 
 
@@ -250,6 +278,9 @@ def _saved_path(meeg, key, listings):
     def find(path):
         if path is None:
             return None
+        if isinstance(path, dict):
+            files = {name: find(file) for name, file in path.items()}
+            return files if files and all(files.values()) else None
         folder, name = os.path.split(path)
         if folder not in listings:
             listings[folder] = (
@@ -287,7 +318,9 @@ def available_derivatives(project):
     for name in project.all_meeg:
         meeg = _load_meeg(project, name)
         if meeg is not None:
-            for key in DERIVATIVES:
+            for key, derivative in DERIVATIVES.items():
+                if derivative.plugin_only:
+                    continue
                 counts[key] += _saved_path(meeg, key, listings) is not None
     return {key: count for key, count in counts.items() if count}
 
@@ -343,6 +376,8 @@ def _set_subject(data, subject):
         _set_subject(data["src"], subject)
     elif isinstance(data, mne.SourceEstimate):
         data.subject = subject
+    elif isinstance(data, mne.SourceMorph):
+        data.subject_from = subject
 
 
 def _anonymize(data, daysback):
@@ -476,6 +511,10 @@ def export_derivatives(
             per_condition = type(data) is dict
             for value in data.values() if per_condition else [data]:
                 _set_subject(value, subject)
+                if key == "morph":
+                    value.subject_to = mri_folders.get(
+                        value.subject_to, value.subject_to
+                    )
                 if daysback is not None:
                     _anonymize(value, daysback)
             _save(
