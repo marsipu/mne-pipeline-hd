@@ -18,6 +18,7 @@ from mne_pipeline_hd.pipeline.bids import export_project_bids
 from mne_pipeline_hd.pipeline.function_utils import RunController
 from mne_pipeline_hd.pipeline.loading import MEEG
 from mne_pipeline_hd.pipeline.node_plugin import (
+    HAS_LEVELS,
     HDFunction,
     _run_order,
     result_nodes,
@@ -219,7 +220,7 @@ def project(controller, monkeypatch, tmp_path):
     return project
 
 
-def _python(script, folder, *arguments):
+def _python(script, folder, *arguments, fails=False):
     environment = {
         **os.environ,
         "MNENODES_SETTINGS_DIR": str(folder),
@@ -235,8 +236,9 @@ def _python(script, folder, *arguments):
         errors="replace",
         check=False,
     )
-    assert process.returncode == 0, process.stdout[-3000:] + process.stderr[-3000:]
-    return process.stdout + process.stderr
+    output = process.stdout + process.stderr
+    assert (process.returncode != 0) == fails, output[-6000:]
+    return output
 
 
 def test_exported_pipeline(project, tmp_path, caplog, monkeypatch):
@@ -255,14 +257,18 @@ def test_exported_pipeline(project, tmp_path, caplog, monkeypatch):
     assert [f.name for f in functions] == [
         *FUNCTIONS,
         *GROUP_FUNCTIONS,
-        *PROJECT_FUNCTIONS,
+        *(PROJECT_FUNCTIONS if HAS_LEVELS else ()),
     ]
-    levels = {f.name: f.level for f in functions}
-    assert levels["average_psd"] == "subject"
-    assert levels["compare_groups"] == "all"
-    assert skipped == {
+    expected_skipped = {
         "source_estimate": "no selected function before it computes its input inverse",
     }
+    if HAS_LEVELS:
+        levels = {f.name: f.level for f in functions}
+        assert levels["average_psd"] == "subject"
+        assert levels["compare_groups"] == "all"
+    else:
+        expected_skipped["compare_groups"] = "it runs for the whole project"
+    assert skipped == expected_skipped
     nodes = result_nodes(functions)
     # The last function changing the data computes the exported result.
     assert nodes["raw_filtered"] == "hd_scale_raw"
@@ -298,16 +304,22 @@ def test_exported_pipeline(project, tmp_path, caplog, monkeypatch):
         pipeline,
         generated,
     )
-    _python(generated, settings)
+    output = _python(generated, settings, fails=not HAS_LEVELS)
 
-    # Functions of groups get the data of all recordings and conditions.
-    averages = destination / "derivatives" / "hd_test" / "grand_averages"
-    trials = json.loads((averages / "names.json").read_text(encoding="utf-8"))
-    # Both groups write this file, the last one replaces it.
-    assert list(trials) == [f"same-{NAME}-{trial}" for trial in TRIALS]
-    assert len(list(computed.rglob("*hdGrandAvgEvokeds*_ave.fif"))) == 2 * len(TRIALS)
-    groups = json.loads((averages / "groups.json").read_text(encoding="utf-8"))
-    assert groups == {"all": 1, "same": 1}
+    if HAS_LEVELS:
+        # Functions of groups get the data of all recordings and conditions.
+        averages = destination / "derivatives" / "hd_test" / "grand_averages"
+        trials = json.loads((averages / "names.json").read_text(encoding="utf-8"))
+        # Both groups write this file, the last one replaces it.
+        assert list(trials) == [f"same-{NAME}-{trial}" for trial in TRIALS]
+        averaged = list(computed.rglob("*hdGrandAvgEvokeds*_ave.fif"))
+        assert len(averaged) == 2 * len(TRIALS)
+        groups = json.loads((averages / "groups.json").read_text(encoding="utf-8"))
+        assert groups == {"all": 1, "same": 1}
+    else:
+        # Only the nodes of both groups fail, all others are compared below.
+        assert f"with {2 * len(GROUP_FUNCTIONS)} errors" in output
+        assert "groups of mne-pipeline-hd need a newer version of mne-nodes" in output
     # The result of a subject is not exported, but computed again.
     psd = next(computed.rglob("*hdAveragePsd*_spectrum.h5"))
     data = mne.time_frequency.read_spectrum(psd).get_data()
