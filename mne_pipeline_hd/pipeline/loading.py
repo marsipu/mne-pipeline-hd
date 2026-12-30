@@ -171,10 +171,6 @@ class BaseLoading:
             self.init_plot_files()
             self.init_paths()
             self.load_file_parameter_file()
-            # Lets the nodes of mne-nodes replace the files of the data
-            attach_io = getattr(controller, "attach_io", None)
-            if attach_io is not None:
-                attach_io(self)
 
     def init_plot_files(self):
         # Prepare plot-files-dictionary for Loading-Object
@@ -1436,7 +1432,7 @@ class FSMRI(BaseLoading):
         self.load_labels = load_labels
         super().__init__(name, controller)
 
-        if name == "fsaverage" and not hasattr(controller, "attach_io"):
+        if name == "fsaverage":
             self.init_fsaverage()
 
     def init_attributes(self):

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import mne
 from qtpy import compat
-from qtpy.QtCore import Qt, QTimer
+from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -47,11 +47,6 @@ from mne_pipeline_hd.pipeline.bids_derivatives import (
     available_derivatives,
     default_node,
     validate_derivatives,
-)
-from mne_pipeline_hd.pipeline.node_plugin import (
-    computes_bem,
-    result_nodes,
-    selected_nodes,
 )
 
 
@@ -131,11 +126,10 @@ class DatasetDescriptionDialog(QDialog):
 
 
 class BIDSExportDialog(QDialog):
-    """Export a project as a BIDS dataset with a pipeline for mne-nodes.
+    """Export a project as a BIDS dataset for mne-nodes.
 
-    The tabs are the steps of the export: the recordings, the functions which become
-    the pipeline, their saved results and the destination. The dialog is not modal, so
-    that functions can be selected in the main window meanwhile.
+    The tabs are the steps of the export: the recordings, the saved results and the
+    destination.
     """
 
     def __init__(self, main_win):
@@ -148,25 +142,13 @@ class BIDSExportDialog(QDialog):
         self.tabs = QTabWidget()
         main_layout.addWidget(self.tabs)
         self._add_recordings()
-        self._add_functions()
         self._add_derivatives()
         self._add_destination()
         self.export_button = QPushButton("Export project")
         self.export_button.clicked.connect(self._export)
         main_layout.addWidget(self.export_button)
-        # The pipeline is exported by default, if there are functions for it.
-        self.pipeline_wanted = True
-        self.watershed_wanted = False
-        self.copy_watershed.clicked.connect(self._watershed_clicked)
-        self.export_functions.clicked.connect(self._pipeline_clicked)
-        self.export_functions.setChecked(self.export_functions.isEnabled())
-        # Several functions can change at once, e.g. those of a group.
-        self.update_timer = QTimer(self)
-        self.update_timer.setSingleShot(True)
-        self.update_timer.setInterval(100)
-        self.update_timer.timeout.connect(self._update_functions)
         self.resize(1000, 750)
-        self.show()
+        self.open()
 
     def _add_tab(self, title):
         """Add a tab for the next step and return its layout."""
@@ -319,8 +301,7 @@ class BIDSExportDialog(QDialog):
         self.copy_watershed.setToolTip(
             "Include the bem/watershed folder and the BEM surfaces "
             "(e.g. bem/inner_skull.surf) of each exported segmentation, "
-            "if available. They are always copied if an exported function computes "
-            "the BEM."
+            "if available."
         )
         layout.addWidget(self.copy_watershed)
 
@@ -339,104 +320,14 @@ class BIDSExportDialog(QDialog):
         layout.addWidget(warning)
         layout.addStretch()
 
-    def _add_functions(self):
-        """Add the step to export the selected functions as a pipeline."""
-        layout = self._add_tab("Functions")
-        help_label = QLabel(
-            "The functions selected in the main window become a pipeline of mne-nodes, "
-            "with the parameters of the active preset. Their saved results count as "
-            "computed, so select the functions and the preset which computed them "
-            "before the export. mne-pipeline-hd must be installed together with "
-            "mne-nodes to run the pipeline."
-        )
-        help_label.setWordWrap(True)
-        layout.addWidget(help_label)
-        self.export_functions = QCheckBox("Export the functions as a pipeline")
-        self.export_functions.toggled.connect(self._functions_toggled)
-        layout.addWidget(self.export_functions)
-        self.no_functions = QLabel("No functions are selected in the main window.")
-        layout.addWidget(self.no_functions)
-        self.functions = QTableWidget(0, 3)
-        self.functions.setHorizontalHeaderLabels(["Function", "In mne-nodes", "Reason"])
-        self.functions.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.functions.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.functions, 1)
-        self._fill_functions()
-
-    def _fill_functions(self):
-        """Show the functions selected in the main window."""
-        functions, skipped = selected_nodes(self.project)
-        self.nodes = result_nodes(functions)
-        self.needs_bem = computes_bem(functions)
-        self.export_functions.setEnabled(bool(functions))
-        rows = [
-            (
-                function.name,
-                "Node" if function.reason is None else "Node with its saved results",
-                function.reason or "",
-            )
-            for function in functions
-        ]
-        rows += [(name, "Not exported", reason) for name, reason in skipped.items()]
-        self.no_functions.setVisible(not rows)
-        self.functions.setRowCount(len(rows))
-        for row, texts in enumerate(rows):
-            for column, text in enumerate(texts):
-                self.functions.setItem(row, column, QTableWidgetItem(text))
-        self.functions.resizeColumnsToContents()
-
-    def functions_changed(self):
-        """Update the functions soon after those in the main window changed."""
-        self.update_timer.start()
-
-    def _pipeline_clicked(self, checked):
-        self.pipeline_wanted = checked
-
-    def _watershed_clicked(self, checked):
-        self.watershed_wanted = checked
-
-    def _update_functions(self):
-        """Update the functions and results, but keep what the user entered."""
-        self.update_timer.stop()
-        nodes = self.nodes if self.export_functions.isChecked() else {}
-        self._fill_functions()
-        if self.project.p_preset != self.preset:
-            # Each preset has its own results.
-            self._fill_derivatives()
-            nodes = {}
-        self.export_functions.blockSignals(True)
-        self.export_functions.setChecked(
-            self.pipeline_wanted and self.export_functions.isEnabled()
-        )
-        self.export_functions.blockSignals(False)
-        self._update_nodes(nodes)
-
     def _add_derivatives(self):
         """Add the step to select saved results."""
         layout = self._add_tab("Saved results")
-        self.derivatives = QTableWidget(0, 3)
+        counts = available_derivatives(self.project)
+        self.derivatives = QTableWidget(len(counts), 3)
         self.derivatives.setHorizontalHeaderLabels(
             ["Saved results", "Recordings", "Node in mne-nodes"]
         )
-        self.derivatives.horizontalHeader().setStretchLastSection(True)
-        self.derivatives.setItemDelegate(CheckBoxDelegate(self.derivatives))
-        self.derivatives_help = QLabel()
-        self.derivatives_help.setToolTip(
-            "The suggested nodes are from the plugins simple-functions and "
-            "mne-functions. Add the output for nodes with several outputs, "
-            "e.g. tfr_morlet:power."
-        )
-        self.derivatives_help.setWordWrap(True)
-        layout.addWidget(self.derivatives_help)
-        layout.addLayout(self._select_buttons(self.derivatives))
-        layout.addWidget(self.derivatives, 1)
-        self._fill_derivatives()
-
-    def _fill_derivatives(self):
-        """Show the saved results of the active preset."""
-        self.preset = self.project.p_preset
-        counts = available_derivatives(self.project)
-        self.derivatives.setRowCount(len(counts))
         for row, (key, count) in enumerate(counts.items()):
             item = QTableWidgetItem(DERIVATIVES[key].name)
             item.setData(Qt.UserRole, key)
@@ -448,36 +339,24 @@ class BIDSExportDialog(QDialog):
             for column, cell in enumerate((item, count_item, node_item)):
                 self.derivatives.setItem(row, column, cell)
         self.derivatives.resizeColumnsToContents()
-        self.derivatives_help.setText(
+        self.derivatives.horizontalHeader().setStretchLastSection(True)
+        self.derivatives.setItemDelegate(CheckBoxDelegate(self.derivatives))
+        help_label = QLabel(
             "mne-nodes finds saved results by the name of the node computing them. "
-            "Results of the exported functions have their nodes already. For others, "
-            "enter the node names of your own pipeline."
+            "Enter the node names of your pipeline. Functions are not exported, see "
+            "the documentation for how to rewrite them for mne-nodes."
             if counts
             else "The active parameter preset has no saved results."
         )
-
-    def _functions_toggled(self, checked):
-        """Use the nodes of the exported functions for their saved results."""
-        self._update_nodes({} if checked else self.nodes)
-
-    def _update_nodes(self, previous):
-        """Update the saved results whose nodes changed from the previous ones."""
-        exported = self.export_functions.isChecked()
-        # The export copies the surfaces for a node computing the BEM in any case.
-        needs_bem = exported and self.needs_bem
-        self.copy_watershed.setEnabled(not needs_bem)
-        self.copy_watershed.setChecked(needs_bem or self.watershed_wanted)
-        nodes = self.nodes if exported else {}
-        for row in range(self.derivatives.rowCount()):
-            item = self.derivatives.item(row, 0)
-            key = item.data(Qt.UserRole)
-            if nodes.get(key) == previous.get(key):
-                continue
-            self.derivatives.item(row, 2).setText(
-                nodes.get(key) or default_node(self.project, key)
-            )
-            if (key in nodes) != (key in previous):
-                item.setCheckState(Qt.Checked if key in nodes else Qt.Unchecked)
+        help_label.setToolTip(
+            "The suggested nodes are from the plugins simple-functions and "
+            "mne-functions. Add the output for nodes with several outputs, "
+            "e.g. tfr_morlet:power."
+        )
+        help_label.setWordWrap(True)
+        layout.addWidget(help_label)
+        layout.addLayout(self._select_buttons(self.derivatives))
+        layout.addWidget(self.derivatives, 1)
 
     def _selected_derivatives(self):
         """Return the node of each checked result."""
@@ -697,11 +576,9 @@ class BIDSExportDialog(QDialog):
         return answer == QMessageBox.Yes
 
     def _export(self):
-        if self.update_timer.isActive():
-            self._update_functions()
         destination = self.destination.text().strip()
         if not destination:
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentIndex(2)
             QMessageBox.warning(self, "BIDS export", "Set a destination directory.")
             return
         recordings, mri_subjects = self._mapping(selected=True)
@@ -723,7 +600,7 @@ class BIDSExportDialog(QDialog):
         try:
             validate_derivatives(derivatives)
         except ValueError as error:
-            self.tabs.setCurrentIndex(2)
+            self.tabs.setCurrentIndex(1)
             QMessageBox.warning(self, "Invalid nodes", str(error))
             return
         if self.delete_other_files.isChecked() and not self._confirm_deletion(
@@ -745,7 +622,6 @@ class BIDSExportDialog(QDialog):
             delete_other_files=self.delete_other_files.isChecked(),
             copy_watershed=self.copy_watershed.isChecked(),
             derivatives=derivatives,
-            export_functions=self.export_functions.isChecked(),
             title="Exporting project to BIDS",
             show_console=True,
             return_exception=True,

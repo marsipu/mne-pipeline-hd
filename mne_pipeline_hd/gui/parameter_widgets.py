@@ -2151,7 +2151,6 @@ class ParametersDock(QDockWidget):
             self.ct.pr.load_default_parameters()
             self.p_preset_cmbx.addItem(preset_name)
             self.p_preset_cmbx.setCurrentText(preset_name)
-            self.mw.functions_changed.emit()
 
     def redraw_param_widgets(self):
         self.general_layout.removeWidget(self.tab_param_widget)
@@ -2166,7 +2165,6 @@ class ParametersDock(QDockWidget):
             param_gui = self.param_guis[gui_name]
             param_gui.read_param()
             param_gui._set_param()
-        self.mw.functions_changed.emit()
 
     def reset_all_parameters(self):
         msgbox = QMessageBox.question(

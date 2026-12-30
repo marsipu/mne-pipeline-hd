@@ -37,13 +37,6 @@ from mne_pipeline_hd.pipeline.bids_derivatives import (
     export_derivatives,
     validate_derivatives,
 )
-from mne_pipeline_hd.pipeline.node_pipeline import create_pipeline
-from mne_pipeline_hd.pipeline.node_plugin import (
-    computes_bem,
-    plugin_name,
-    selected_nodes,
-    write_plugin,
-)
 from mne_pipeline_hd.pipeline.pipeline_utils import logger, type_json_hook
 
 # Exclude pipeline-generated source models and inverse solutions. From bem/, only the
@@ -191,12 +184,8 @@ def validate_bids_mapping(
     allow_missing_sessions=False,
     allow_subset=False,
     shared_mris=(),
-    added_mris=(),
 ):
-    """Reject ambiguous or incomplete mappings before writing anything.
-
-    ``added_mris`` are segmentations the functions need besides those of the project.
-    """
+    """Reject ambiguous or incomplete mappings before writing anything."""
     names = [recording.name for recording in recordings]
     if (
         len(names) != len(set(names))
@@ -213,7 +202,7 @@ def validate_bids_mapping(
         for name in project.all_meeg
         if project.meeg_to_fsmri.get(name) not in (None, "None")
     }
-    available_mris = {*project.all_fsmri, *assigned_mris, *added_mris}
+    available_mris = set(project.all_fsmri) | assigned_mris
     if not set(shared_mris) <= available_mris:
         raise ValueError("Shared templates must be registered project MRIs.")
     if not set(mri_subjects) <= available_mris or (
@@ -589,7 +578,6 @@ def export_project_bids(
     delete_other_files=False,
     copy_watershed=False,
     derivatives=None,
-    export_functions=False,
 ):
     """Copy a complete project into a new, empty or existing BIDS directory.
 
@@ -599,10 +587,6 @@ def export_project_bids(
     ``derivatives`` adds saved results of this preset for mne-nodes. It maps data types
     to the name of the node which computes them in mne-nodes, see
     ``bids_derivatives.DERIVATIVES`` and ``bids_derivatives.default_node``.
-    ``export_functions`` adds the selected functions as a plugin for mne-nodes with a
-    pipeline, in which the results in ``derivatives`` count as computed already. For
-    this, use the nodes from ``node_plugin.result_nodes``. Functions computing a BEM
-    turn on ``copy_watershed``.
     Anonymization applies to electrophysiology metadata, not MRI/FreeSurfer files.
     The destination is changed only after the entire export has been prepared.
 
@@ -632,32 +616,6 @@ def export_project_bids(
         allow_subset=selected_only,
         shared_mris=shared_mris,
     )
-    functions, added_mris = [], []
-    if export_functions:
-        functions, skipped_functions = selected_nodes(
-            project, [recording.name for recording in recordings]
-        )
-        for name, reason in skipped_functions.items():
-            logger().warning(f"{name} is not exported as a node: {reason}.")
-        for function in functions:
-            if function.reason is not None:
-                logger().warning(
-                    f"The node of {function.name} returns the saved results, because "
-                    f"{function.reason}."
-                )
-        # Nodes computing a BEM need its surfaces.
-        copy_watershed = copy_watershed or computes_bem(functions)
-        if not functions:
-            raise ValueError("None of the selected functions can be exported as nodes.")
-        # Morphing needs the surfaces of the segmentation it morphs to.
-        for mri in {mri for function in functions for mri in function.segmentations}:
-            if mri not in mri_subjects:
-                shared_mris |= {mri}
-                added_mris.append(mri)
-                numbers = (f"template{n}" for n in range(1, len(mri_subjects) + 2))
-                mri_subjects[mri] = next(
-                    label for label in numbers if label not in mri_subjects.values()
-                )
     event_ids = _read_event_ids(project) if recordings else {}
     destination = Path(destination).expanduser().resolve()
     for source in (project.project_path, project.ct.subjects_dir):
@@ -701,8 +659,6 @@ def export_project_bids(
         + len(mri_subjects)
         + len(trans_paths)
         + len(recordings) * len(derivatives)
-        + len(recordings)
-        * sum(len(f.outputs) for f in functions if f.reason is not None)
         + 1
     )
     completed = 0
@@ -738,7 +694,6 @@ def export_project_bids(
             mri_subjects,
             allow_subset=selected_only,
             shared_mris=shared_mris,
-            added_mris=added_mris,
         )
         for name in empty_names:
             if "meg" not in raws[name] or raws[name].info["meas_date"] is None:
@@ -956,7 +911,7 @@ def export_project_bids(
                         else "Head-MRI transforms"
                     ),
                 )
-            if derivatives or functions:
+            if derivatives:
                 mri_folders = {
                     project.meeg_to_fsmri.get(r.name): f"sub-{r.subject}"
                     for r in recordings
@@ -966,7 +921,6 @@ def export_project_bids(
                     mri: f"tpl-{label}" if mri in shared_mris else f"sub-{label}"
                     for mri, label in mri_subjects.items()
                 }
-            if derivatives:
                 kept = export_derivatives(
                     project,
                     trans_root,
@@ -997,34 +951,6 @@ def export_project_bids(
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, target)
                     progress(f"Copied transform: {path.basename}", advance=True)
-            written = set()
-            if functions:
-                progress("Exporting the selected functions...")
-                code = Path("code", "mne-nodes")
-                first = plugin = plugin_name("export" if anonymize else project.name)
-                number = 1
-                while not overwrite and any(
-                    (destination / code / name).exists()
-                    for name in (plugin, f"{plugin}.json")
-                ):
-                    number += 1
-                    plugin = f"{first}_{number}"
-                write_plugin(
-                    project,
-                    functions,
-                    root / code / plugin,
-                    exported_paths,
-                    mri_folders,
-                    event_ids,
-                    {name: raw.orig_format for name, raw in raws.items()},
-                    None if anonymize else project.name,
-                    daysback=anonymization["daysback"] if anonymization else None,
-                    progress=progress,
-                )
-                written = {
-                    destination / "derivatives" / "mne-nodes" / path
-                    for path in _relative_files(trans_root)
-                }
             progress("Finalizing BIDS dataset...")
             _publish(
                 root,
@@ -1033,34 +959,6 @@ def export_project_bids(
                 delete_other_files=delete_other_files,
                 kept_files=kept_files,
                 merged_files={profile},
-            )
-    if functions:
-        progress("Creating the pipeline of mne-nodes...")
-        folder = destination / code / plugin
-        result = create_pipeline(
-            destination,
-            folder / f"{plugin}_config.json",
-            folder.with_suffix(".json"),
-            functions,
-            [_first_split(path, destination) for path in exported_paths.values()],
-            written,
-            {
-                group: [
-                    _first_split(exported_paths[name], destination)
-                    for name in project.all_groups.get(group, [])
-                    if name in exported_paths
-                ]
-                for group in project.sel_groups
-            },
-        )
-        logger().info(
-            f"Pipeline for mne-nodes: {folder.with_suffix('.json')}, its plugin: "
-            f"{folder}. {result['current']} exported results count as computed."
-        )
-        if result["other"]:
-            logger().warning(
-                "mne-nodes would compute these results again: "
-                + ", ".join(result["other"])
             )
     progress("BIDS export complete.", advance=True)
     logger().info(f"BIDS export complete: {destination}")

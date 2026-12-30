@@ -14,7 +14,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mne
-import numpy as np
 from mne.minimum_norm import (
     InverseOperator,
     read_inverse_operator,
@@ -58,13 +57,6 @@ def _read_stcs(paths, _meeg):
     }
 
 
-def _read_ltcs(paths, _meeg):
-    return {
-        trial: {label: np.load(path) for label, path in labels.items()}
-        for trial, labels in paths.items()
-    }
-
-
 def _write_raw(path, raw):
     raw.save(path, fmt=raw.orig_format)
     raw.close()
@@ -83,8 +75,6 @@ class Derivative:
     write: Callable
     # Whether it belongs to the FreeSurfer segmentation of a recording
     from_mri: bool = False
-    # Whether only nodes of an exported plugin can load it
-    plugin_only: bool = False
 
 
 def _raw(name, node):
@@ -232,16 +222,6 @@ DERIVATIVES = {
         lambda path, morph: morph.save(path),
     ),
     "stcs_morphed": _stcs("Morphed source estimates", "SourceMorph.apply"),
-    # A dict of arrays with the data and times of each label
-    "ltc": Derivative(
-        "Label time courses",
-        "label_time_course",
-        "ltc",
-        ".npz",
-        _read_ltcs,
-        lambda path, ltc: np.savez(path, **ltc),
-        plugin_only=True,
-    ),
 }
 
 
@@ -318,9 +298,7 @@ def available_derivatives(project):
     for name in project.all_meeg:
         meeg = _load_meeg(project, name)
         if meeg is not None:
-            for key, derivative in DERIVATIVES.items():
-                if derivative.plugin_only:
-                    continue
+            for key in DERIVATIVES:
                 counts[key] += _saved_path(meeg, key, listings) is not None
     return {key: count for key, count in counts.items() if count}
 

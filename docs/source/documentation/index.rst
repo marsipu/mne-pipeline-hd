@@ -2,21 +2,16 @@ Exporting a project to BIDS and MNE-Nodes
 =========================================
 
 Choose **Export > Export project to BIDS and mne-nodes** to copy a project using
-MNE-BIDS, together with its pipeline for MNE-Nodes. The tabs of the dialog are the
+MNE-BIDS and continue with it in MNE-Nodes. The tabs of the dialog are the
 steps of the export:
 
 #. **Recordings**: check the recordings and MRIs to export and review their labels.
-#. **Functions**: the functions selected in the main window become a pipeline (see
-   `Continuing in MNE-Nodes`_). Uncheck **Export the functions as a pipeline** to
-   export only the dataset.
-#. **Saved results**: check the results of the active parameter preset to export.
-   Results of the exported functions are checked already.
+#. **Saved results**: check the results of the active parameter preset to export and
+   enter the nodes which compute them in MNE-Nodes.
 #. **Destination**: choose the folder, what happens to existing files, and whether to
    anonymize the recordings.
 
-The main window stays usable while the dialog is open. When you select or deselect
-functions or change the parameter preset there, the dialog updates its functions and
-their saved results. Changing the project closes it.
+Functions are not exported, see `Rewriting functions for MNE-Nodes`_.
 
 The source project is not modified. Select a new or empty destination directory,
 or an existing BIDS dataset (see `Exporting into an existing dataset`_). The
@@ -59,40 +54,8 @@ last export, files with the previous labels remain unless other files are delete
 Anonymization determines its date shift for each export, so relative timing between
 kept and newly exported recordings may not be preserved.
 
-Continuing in MNE-Nodes
------------------------
-
-Before the export, select the functions and the parameter preset which computed your
-results in the main window. Each function becomes a node ``hd_<function>``, which runs
-the unchanged function with the current parameters, event IDs, bad channels and
-excluded ICA components. The exported results count as already computed by these nodes.
-
-Open the pipeline ``code/mne-nodes/hd_<project>.json`` of the dataset in MNE-Nodes. If
-it asks for the plugin, select the folder ``hd_<project>`` next to it. MNE-Pipeline-HD
-must be installed in the same environment. In existing datasets, a number is added to
-the names unless **Overwrite existing files** is checked.
-
-* Functions which use other recordings with ``MEEG(...)`` become nodes of subjects. They
-  get all recordings of the subject in the dataset, and all of these get the same
-  result. Their saved results are not exported, since MNE-Pipeline-HD computes them for
-  each recording, which can depend on the order.
-* Functions for the whole project, e.g. comparisons of groups, become nodes of all
-  selected groups. Functions which load another project are not exported.
-* Nodes of subjects and all groups need a version of MNE-Nodes which provides them.
-  Otherwise, and for other functions which can't run as nodes, the nodes return saved
-  results which are exportable, also after you computed the data before them again. The
-  same applies to functions which need the data of such functions.
-* The selected groups become custom groups of MNE-Nodes, also in anonymized exports, and
-  functions for groups become nodes of groups. They need a version of MNE-Nodes which
-  provides ``current_group``. Files they write to the folder for grand averages are in
-  ``derivatives/hd_<project>/grand_averages``.
-* The basic functions for grand averages of evokeds, source estimates and label time
-  courses average the recordings of each subject first, so that all subjects count
-  equally. Turn off ``average_subjects`` to weight all recordings equally as
-  MNE-Pipeline-HD does.
-* If a function morphs to another segmentation, e.g. ``fsaverage``, this is exported as a
-  shared template.
-* If only some recordings have an empty-room recording, the nodes run without it.
+Conditions
+----------
 
 The selected event IDs become conditions of MNE-Nodes. Recordings with different event
 IDs or selections get different condition sets. Selections which are Python code can't
@@ -273,8 +236,8 @@ The export includes:
 * Optionally the ``bem/watershed`` folder and the BEM surfaces ``brain.surf``,
   ``inner_skull.surf``, ``outer_skull.surf`` and ``outer_skin.surf`` in ``bem`` of
   each exported segmentation, with
-  **Copy watershed BEM with FreeSurfer segmentations** (off by default, always on
-  and grayed out if an exported function computes the BEM). The original
+  **Copy watershed BEM with FreeSurfer segmentations** (off by default). Check it to
+  compute the BEM in MNE-Nodes. The original
   FreeSurfer subject name at the start of the file names is replaced by the exported
   folder name, e.g. ``sub-001_inner_skull_surface``. Missing or
   unreadable BEM surfaces are created from the watershed folder. Segmentations
@@ -288,8 +251,7 @@ The export includes:
   existing ``derivatives/mne-nodes`` folder is always kept.
 
 * The saved results checked in the dialog, in ``derivatives/mne-nodes``. Dipoles,
-  connectivity and grand averages can't be exported, and label time courses only with the
-  Python API together with the functions.
+  connectivity, label time courses and grand averages can't be exported.
 
 Plots are not copied. Missing optional
 events, T1 images or transforms are not generated. Missing original recordings
@@ -315,50 +277,33 @@ Python API
 anonymize=False)`` exports the same data without opening the dialog. The keyword
 arguments ``overwrite``, ``delete_other_files`` and ``copy_watershed`` (all ``False``
 by default) correspond to the options described above; there is no confirmation
-before deleting files. ``export_functions=True`` exports the selected functions, and
-``derivatives`` maps the saved results to their nodes, e.g. those from
-``mne_pipeline_hd.pipeline.node_plugin.result_nodes``. Use
+before deleting files. ``derivatives`` maps the saved results to their nodes, see
+``DERIVATIVES`` in ``mne_pipeline_hd.pipeline.bids_derivatives``. Use
 ``default_bids_mapping(project)`` from ``mne_pipeline_hd.pipeline.bids`` to obtain
 editable ``BIDSRecording`` objects and the FreeSurfer-name-to-BIDS-subject mapping.
 
-Exporting custom functions to MNE-Nodes
----------------------------------------
+Rewriting functions for MNE-Nodes
+---------------------------------
 
-This command is independent of the export dialog. It rewrites some custom functions
-into a path-loaded MNE-Nodes plugin, which doesn't need MNE-Pipeline-HD to run. The output directory must already exist and must not contain
-the output files. For example, from a command prompt::
+Functions of MNE-Pipeline-HD can't be converted automatically. They load and save their
+data with ``meeg``, ``group`` or ``ct``, find other recordings by their names and depend
+on settings of the project, while functions of MNE-Nodes only get data and parameters and
+return their results. A converted function could run and still give wrong results.
 
-    python -m mne_pipeline_hd.pipeline.mne_nodes_export diss_funcs.py diss_funcs_functions.csv output --parameters diss_funcs_parameters.csv
+The built-in operations and plots are available as the plugin
+``mne-nodes_pipeline-hd-functions``, with ``hd_`` in front of their names. Use these or
+the nodes of other plugins where they do the same, and rewrite only your own functions. We recommend to do this with an AI coding agent, e.g. Claude Code or
+GitHub Copilot, which can read your functions, write the plugin and compare the results.
+Give it access to your custom package and ask for this:
 
-The command reads the standard Pipeline-HD parameters first; repeat
-``--parameters`` to add custom parameter CSV files, with later files taking
-precedence. It creates ``diss_funcs.py`` and ``diss_funcs_config.json`` in the
-output directory without changing the source. Load the JSON using **Plugins >
-Load Plugin from Path** in MNE-Nodes. Review and test generated code and
-install its imported dependencies before using it. Parameter defaults not
-present in the supplied CSVs are taken from Pipeline-HD's default settings,
-not the current project's parameter preset.
+* Write a plugin as described in the `plugin structure
+  <https://marsipu.github.io/mne-nodes/development/plugin_format.html>`_, which
+  imports nothing from ``mne_pipeline_hd``.
+* Make the data loaded from ``meeg`` or ``group`` inputs, saved data outputs, and settings
+  of the project parameters with the values of your parameter preset.
+* Find repeated sessions by participant instead of by the names of recordings, which
+  change with the export.
+* Compare the results of each new function with those saved by MNE-Pipeline-HD, and
+  explain every difference. Only read the original project.
 
-Direct supported ``meeg.load_*`` calls become inputs, and a matching
-``meeg.save_*`` becomes an output. A simple raw/filtered selection becomes
-one raw input: connect the desired recording rather than selecting it inside
-the node. Recording names and bad-channel lists become explicit inputs;
-modified bad-channel lists are returned. Simple CSV sidecars become DataFrame
-inputs or outputs, rather than files written inside the function. Output
-DataFrames represent the data at the original save point. Eligible local helper
-functions are included in the exported source. Simple MRI label selection and
-combination can also be exported with a list of labels as input and the
-combined labels as output. Simple group plotting functions accept one list of
-loaded data per recording plus a matching list of recording names, and return
-the figure instead of saving it internally. Both lists must have equal lengths.
-
-Other project state, complex or conditional I/O, most group functions, and
-unsupported parameter widgets require manual migration. Each skipped function
-is reported; the command exits with a nonzero status if any were skipped. For
-the supplied ``diss_funcs`` example, most functions still need manual migration;
-the exporter does not convert the entire package.
-
-The Python API ``export_custom_functions(source, functions_csv, parameter_csvs,
-destination)`` in ``mne_pipeline_hd.pipeline.mne_nodes_export`` returns the
-exported names and a mapping of skipped names to reasons. Supply the standard
-parameter CSV explicitly when calling the API.
+Check the new functions and the comparison yourself before you use the results.

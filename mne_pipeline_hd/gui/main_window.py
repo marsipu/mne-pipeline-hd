@@ -96,8 +96,6 @@ class MainWindow(QMainWindow):
     # to control function execution
     cancel_functions = Signal(bool)
     plot_running = Signal(bool)
-    # The selected functions or the parameter preset changed
-    functions_changed = Signal()
 
     def __init__(self, controller):
         super().__init__()
@@ -112,7 +110,6 @@ class MainWindow(QMainWindow):
         self.pr = controller.pr
         self.edu_tour = None
         self.bt_dict = {}
-        self.bids_export_dialog = None
         # For functions, which should or should not
         # be called durin initialization
         self.first_init = True
@@ -137,8 +134,6 @@ class MainWindow(QMainWindow):
         self.first_init = False
 
     def update_project_ui(self):
-        # It shows the previous project
-        self.close_bids_export()
         # Redraw function-buttons and parameter-widgets
         self.redraw_func_and_param()
         # Update Subject-Lists
@@ -149,24 +144,6 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"Home-Path: {self.ct.home_path}, " f"Project: {self.pr.name}"
         )
-
-    def open_bids_export(self):
-        """Open the export dialog, or show it if it is open already."""
-        if self.bids_export_dialog is None:
-            dialog = self.bids_export_dialog = BIDSExportDialog(self)
-            self.functions_changed.connect(dialog.functions_changed)
-            dialog.finished.connect(self._bids_export_closed)
-        self.bids_export_dialog.showNormal()
-        self.bids_export_dialog.raise_()
-        self.bids_export_dialog.activateWindow()
-
-    def close_bids_export(self):
-        if self.bids_export_dialog is not None:
-            self.bids_export_dialog.reject()
-
-    def _bids_export_closed(self):
-        self.bids_export_dialog.deleteLater()
-        self.bids_export_dialog = None
 
     def change_home_path(self):
         # First save the former projects-data
@@ -303,7 +280,7 @@ class MainWindow(QMainWindow):
         export_menu = self.menuBar().addMenu("&Export")
         export_menu.addAction("Export MEEG", partial(ExportDialog, self))
         export_menu.addAction(
-            "Export project to BIDS and mne-nodes", self.open_bids_export
+            "Export project to BIDS and mne-nodes", partial(BIDSExportDialog, self)
         )
 
         prep_menu = self.menuBar().addMenu("&Preparation")
@@ -611,7 +588,6 @@ class MainWindow(QMainWindow):
 
     def func_selected(self, function):
         self._update_selected_functions(function, self.bt_dict[function].isChecked())
-        self.functions_changed.emit()
 
     def func_group_toggled(self):
         for function in self.bt_dict:
@@ -620,7 +596,6 @@ class MainWindow(QMainWindow):
                 self.bt_dict[function].isChecked()
                 and self.bt_dict[function].isEnabled(),
             )
-        self.functions_changed.emit()
 
     def update_selected_funcs(self):
         for function in self.bt_dict:
@@ -700,7 +675,6 @@ class MainWindow(QMainWindow):
         for x in self.bt_dict:
             self.bt_dict[x].setChecked(False)
         self.pr.sel_functions.clear()
-        self.functions_changed.emit()
 
     def start(self):
         if self.pipeline_running:
@@ -806,7 +780,6 @@ class MainWindow(QMainWindow):
         else:
             if self.edu_tour:
                 self.edu_tour.close()
-            self.close_bids_export()
             event.accept()
             _object_refs["main_window"] = None
 

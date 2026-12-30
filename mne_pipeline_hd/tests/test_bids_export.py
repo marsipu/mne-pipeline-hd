@@ -17,7 +17,6 @@ from mne_pipeline_hd.pipeline.bids import (
     BIDSRecording,
     bids_mapping_from_pattern,
 )
-from mne_pipeline_hd.pipeline.node_plugin import HDFunction
 from mne_pipeline_hd.pipeline.project import Project
 
 
@@ -28,7 +27,6 @@ def saved_results(monkeypatch):
     module = "mne_pipeline_hd.gui.bids_export"
     monkeypatch.setattr(f"{module}.available_derivatives", lambda project: counts)
     monkeypatch.setattr(f"{module}.default_node", lambda project, key: "make_epochs")
-    monkeypatch.setattr(f"{module}.selected_nodes", lambda project: ([], {}))
     return counts
 
 
@@ -39,7 +37,6 @@ def _dialog(qtbot, names=None):
         all_fsmri=["mri"],
         all_erm=[],
         meeg_to_fsmri=dict.fromkeys(names, "mri"),
-        p_preset="Default",
     )
     parent = QMainWindow()
     parent.ct = SimpleNamespace(pr=project)
@@ -202,7 +199,6 @@ def test_shared_template_dialog(qtbot):
             all_fsmri=["fsaverage"],
             all_erm=[],
             meeg_to_fsmri=dict.fromkeys(["pp1_rest_a", "pp2_rest_a"], "fsaverage"),
-            p_preset="Default",
         )
     )
     qtbot.addWidget(parent)
@@ -294,7 +290,7 @@ def test_derivatives_forwarded(qtbot, monkeypatch, tmp_path, saved_results):
     monkeypatch.setattr(
         "mne_pipeline_hd.gui.bids_export.WorkerDialog",
         lambda *args, **kwargs: (
-            captured.append((kwargs["derivatives"], kwargs["export_functions"]))
+            captured.append(kwargs["derivatives"])
             or SimpleNamespace(
                 thread_finished=SimpleNamespace(connect=lambda slot: None)
             )
@@ -303,86 +299,14 @@ def test_derivatives_forwarded(qtbot, monkeypatch, tmp_path, saved_results):
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
     dialog.project.export_bids = lambda **kwargs: None
     dialog._export()
-    assert captured == [({}, False)]
+    assert captured == [{}]
     for row in range(2):
         dialog.derivatives.item(row, 0).setCheckState(Qt.Checked)
     dialog._export()
     assert "same file" in warnings[0]
     dialog.derivatives.item(1, 2).setText("eog")
     dialog._export()
-    assert captured[1:] == [({"epochs": "make_epochs", "epochs_eog": "eog"}, False)]
-
-    # The pipeline is exported by default with the results of its functions.
-    function = HDFunction("epoch_raw", "MEEG", "operations", None, {})
-    function.outputs = function.results = ["epochs"]
-    monkeypatch.setattr(
-        "mne_pipeline_hd.gui.bids_export.selected_nodes",
-        lambda project: ([function], {"tfr": "a reason"}),
-    )
-    _parent2, dialog = _dialog(qtbot)
-    dialog.destination.setText(str(tmp_path / "bids"))
-    dialog.project.export_bids = lambda **kwargs: None
-    assert dialog.functions.item(1, 2).text() == "a reason"
-    dialog._export()
-    assert captured[2:] == [({"epochs": "hd_epoch_raw"}, True)]
-    dialog.export_functions.setChecked(False)
-    dialog._export()
-    assert captured[3:] == [({}, False)]
-    assert dialog.derivatives.item(0, 2).text() == "make_epochs"
-
-
-def test_functions_updated(qtbot, main_window, monkeypatch, saved_results):
-    """Functions selected while the dialog is open keep other entries."""
-    saved_results.update({"epochs": 1, "evoked": 1})
-    function = HDFunction("epoch_raw", "MEEG", "operations", None, {})
-    function.outputs = function.results = ["epochs"]
-    bem = HDFunction("prepare_bem", "FSMRI", "operations", None, {})
-    bem.outputs = bem.results = ["bem_solution"]
-    monkeypatch.setattr(
-        "mne_pipeline_hd.gui.bids_export.selected_nodes",
-        lambda project: (
-            [f for f in (bem, function) if f.name in project.sel_functions],
-            {},
-        ),
-    )
-    main_window.clear()
-    main_window.open_bids_export()
-    dialog = main_window.bids_export_dialog
-    main_window.open_bids_export()
-    assert main_window.bids_export_dialog is dialog
-    assert not dialog.isModal()
-    assert not dialog.export_functions.isEnabled()
-    dialog.derivatives.item(1, 0).setCheckState(Qt.Checked)
-    dialog.derivatives.item(1, 2).setText("my_node")
-    button = main_window.bt_dict["epoch_raw"]
-
-    button.click()
-    qtbot.waitUntil(dialog.export_functions.isChecked)
-    assert dialog.functions.item(0, 0).text() == "epoch_raw"
-    results = {"epochs": "hd_epoch_raw", "evoked": "my_node"}
-    assert dialog._selected_derivatives() == results
-    # An unchecked result stays unchecked when other functions change.
-    dialog.derivatives.item(0, 0).setCheckState(Qt.Unchecked)
-    main_window.functions_changed.emit()
-    dialog._update_functions()
-    assert dialog._selected_derivatives() == {"evoked": "my_node"}
-
-    button.click()
-    qtbot.waitUntil(lambda: dialog.functions.rowCount() == 0)
-    assert not dialog.export_functions.isChecked()
-    assert dialog._selected_derivatives() == {"evoked": "my_node"}
-
-    # The BEM surfaces are always copied for a node computing the BEM.
-    copy_watershed = dialog.copy_watershed
-    assert copy_watershed.isEnabled() and not copy_watershed.isChecked()
-    main_window.bt_dict["prepare_bem"].click()
-    qtbot.waitUntil(copy_watershed.isChecked)
-    assert not copy_watershed.isEnabled()
-    dialog.export_functions.click()
-    assert copy_watershed.isEnabled() and not copy_watershed.isChecked()
-    # The dialog of another project would show the wrong recordings.
-    main_window.update_project_ui()
-    assert main_window.bids_export_dialog is None
+    assert captured[1:] == [{"epochs": "make_epochs", "epochs_eog": "eog"}]
 
 
 @pytest.mark.parametrize("released_mne_nodes", [False, True])
@@ -712,7 +636,6 @@ def test_project_export_api(monkeypatch, tmp_path):
                 "delete_other_files": False,
                 "copy_watershed": False,
                 "derivatives": None,
-                "export_functions": False,
             },
         )
     ]
