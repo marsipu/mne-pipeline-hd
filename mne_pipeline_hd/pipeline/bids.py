@@ -32,6 +32,17 @@ from mne_nodes.backend.bids_mapping import (
     validate_bids_label as _validate_label,
 )
 
+from mne_pipeline_hd.pipeline.bids_conditions import export_conditions
+from mne_pipeline_hd.pipeline.bids_derivatives import (
+    export_derivatives,
+    validate_derivatives,
+)
+from mne_pipeline_hd.pipeline.node_pipeline import create_pipeline
+from mne_pipeline_hd.pipeline.node_plugin import (
+    plugin_name,
+    selected_nodes,
+    write_plugin,
+)
 from mne_pipeline_hd.pipeline.pipeline_utils import logger, type_json_hook
 
 # Exclude pipeline-generated source models and inverse solutions. From bem/, only the
@@ -301,7 +312,7 @@ def _description(root, name, derivative=False, metadata=None):
     )
 
 
-def _transforms_description(trans_root, destination):
+def _derivatives_description(trans_root, destination, name):
     """Describe the derivatives folder of MNE-Nodes, keeping its own description."""
     trans_root.mkdir(parents=True)
     path = trans_root / "dataset_description.json"
@@ -309,7 +320,7 @@ def _transforms_description(trans_root, destination):
     if existing.is_file():
         shutil.copy2(existing, path)
         return
-    _description(trans_root, "Head-MRI transforms", derivative=True)
+    _description(trans_root, name, derivative=True)
     description = json.loads(path.read_text(encoding="utf-8"))
     description["GeneratedBy"] = [{"Name": "mne-pipeline-hd"}]
     # MNE-Nodes refers to the raw dataset by this name and keeps this description.
@@ -432,6 +443,12 @@ def _exported_files(destination, path, raw, has_events):
     return None
 
 
+def _first_split(path, root):
+    """Return the path of a recording, or of its first file if it was split."""
+    first = path.copy().update(root=root, split="01", check=False)
+    return first if first.fpath.is_file() else path
+
+
 def _merge_table(
     existing, new, key, *, overwrite, delete_other_files, kept_rows=frozenset()
 ):
@@ -454,12 +471,19 @@ def _merge_table(
 
 
 def _publish(
-    root, destination, *, overwrite, delete_other_files, kept_files=frozenset()
+    root,
+    destination,
+    *,
+    overwrite,
+    delete_other_files,
+    kept_files=frozenset(),
+    merged_files=frozenset(),
 ):
     """Move the complete export from root to a new or existing destination.
 
     ``kept_files`` are part of the export, but were not written to root since they
-    already exist in the destination.
+    already exist in the destination. ``merged_files`` contain the data of the existing
+    files already, so they always replace them.
     """
     # Recheck at publication time, the export may have taken a long time.
     _check_destination(destination)
@@ -476,7 +500,7 @@ def _publish(
             (root / path).write_text(f"{header}\n", encoding="utf-8", newline="\n")
     files = _relative_files(root)
     # Merge before touching the destination, so that invalid tables change nothing.
-    tables = set()
+    merged = set(merged_files)
     for path in files:
         key = _table_key(path)
         if key is not None and (destination / path).is_file():
@@ -494,7 +518,7 @@ def _publish(
                     if kept.is_relative_to(path.parent)
                 },
             )
-            tables.add(path)
+            merged.add(path)
     if delete_other_files:
         # Delete before writing: names may differ only in case on some file systems.
         written = {os.path.normcase(path) for path in (*files, *kept_files)}
@@ -511,7 +535,7 @@ def _publish(
     for path in files:
         target = destination / path
         # lexists also protects unavailable git-annex links
-        if os.path.lexists(target) and not overwrite and path not in tables:
+        if os.path.lexists(target) and not overwrite and path not in merged:
             logger().info(f"Kept existing file: {path}")
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -559,11 +583,21 @@ def export_project_bids(
     overwrite=False,
     delete_other_files=False,
     copy_watershed=False,
+    derivatives=None,
+    export_functions=False,
 ):
     """Copy a complete project into a new, empty or existing BIDS directory.
 
-    Events come from the active parameter preset. Only FreeSurfer reconstruction
+    Events come from the active parameter preset. FreeSurfer reconstruction
     directories and existing head/MRI transforms are included as derivatives.
+    The selected event IDs of the recordings become condition sets of mne-nodes.
+    ``derivatives`` adds saved results of this preset for mne-nodes. It maps data types
+    to the name of the node which computes them in mne-nodes, see
+    ``bids_derivatives.DERIVATIVES`` and ``bids_derivatives.default_node``.
+    ``export_functions`` adds the selected functions as a plugin for mne-nodes with a
+    pipeline, in which the results in ``derivatives`` count as computed already. For
+    this, use the nodes from ``node_plugin.result_nodes``. Functions computing a BEM
+    turn on ``copy_watershed``.
     Anonymization applies to electrophysiology metadata, not MRI/FreeSurfer files.
     The destination is changed only after the entire export has been prepared.
 
@@ -579,6 +613,8 @@ def export_project_bids(
         worker_signals.pgbar_text.emit("Validating BIDS export...")
     shared_mris = frozenset(shared_mris)
     defaults, default_mris = default_bids_mapping(project, shared_mris=shared_mris)
+    derivatives = dict(derivatives or {})
+    validate_derivatives(derivatives)
     dataset_description = dict(dataset_description or {})
     validate_dataset_description(dataset_description)
     recordings = defaults if recordings is None else list(recordings)
@@ -591,6 +627,26 @@ def export_project_bids(
         allow_subset=selected_only,
         shared_mris=shared_mris,
     )
+    functions = []
+    if export_functions:
+        functions, skipped_functions = selected_nodes(
+            project, [recording.name for recording in recordings]
+        )
+        for name, reason in skipped_functions.items():
+            logger().warning(f"{name} is not exported as a node: {reason}.")
+        for function in functions:
+            if function.reason is not None:
+                logger().warning(
+                    f"The node of {function.name} returns the saved results, because "
+                    f"{function.reason}."
+                )
+        # Nodes computing a BEM need its surfaces.
+        copy_watershed = copy_watershed or any(
+            "bem_solution" in function.outputs and function.reason is None
+            for function in functions
+        )
+        if not functions:
+            raise ValueError("None of the selected functions can be exported as nodes.")
     event_ids = _read_event_ids(project) if recordings else {}
     destination = Path(destination).expanduser().resolve()
     for source in (project.project_path, project.ct.subjects_dir):
@@ -633,6 +689,9 @@ def export_project_bids(
         + len(recordings)
         + len(mri_subjects)
         + len(trans_paths)
+        + len(recordings) * len(derivatives)
+        + len(recordings)
+        * sum(len(f.outputs) for f in functions if f.reason is not None)
         + 1
     )
     completed = 0
@@ -711,6 +770,7 @@ def export_project_bids(
                 metadata=dataset_description,
             )
             recording_paths, recording_events, skipped = {}, {}, {}
+            with_events = set()
             for recording in recordings:
                 path = BIDSPath(
                     root=root,
@@ -732,6 +792,8 @@ def export_project_bids(
                 has_events = bool(
                     len(raw.annotations) or (events is not None and len(events))
                 )
+                if has_events:
+                    with_events.add(recording.name)
                 if not overwrite:
                     exported = _exported_files(destination, path, raw, has_events)
                     if exported is not None:
@@ -778,9 +840,10 @@ def export_project_bids(
                     anonymize=anonymization,
                 )
                 progress(f"Exported empty-room recording: {name}", advance=True)
-            transforms = []
+            transforms, exported_paths = [], {}
             for recording in recordings:
                 if recording.name in skipped:
+                    exported_paths[recording.name] = skipped[recording.name][0]
                     if recording.name in trans_paths:
                         transforms.append(
                             (skipped[recording.name][0], trans_paths[recording.name])
@@ -801,6 +864,7 @@ def export_project_bids(
                     empty_room=empty_paths.get(project.meeg_to_erm.get(recording.name)),
                     anonymize=anonymization,
                 )
+                exported_paths[recording.name] = raw_path
                 if recording.name in trans_paths:
                     transforms.append((raw_path, trans_paths[recording.name]))
                 progress(f"Exported recording: {recording.name}", advance=True)
@@ -849,11 +913,62 @@ def export_project_bids(
                 _description(
                     fs_root, "Native FreeSurfer reconstructions", derivative=True
                 )
+            # The default derivatives folder of MNE-Nodes
+            trans_root = root / "derivatives" / "mne-nodes"
+            kept_files = set().union(*(files for _, files in skipped.values()))
+            progress("Exporting conditions...")
+            profile = export_conditions(
+                root,
+                destination,
+                [
+                    (
+                        name,
+                        _first_split(path, destination if name in skipped else root),
+                        project.sel_event_id.get(name) or {},
+                        event_ids.get(name, {}),
+                        name in with_events,
+                    )
+                    for name, path in exported_paths.items()
+                ],
+                overwrite=overwrite,
+            )
+            if profile is not None:
+                kept_files.add(profile)
+            if transforms or derivatives:
+                _derivatives_description(
+                    trans_root,
+                    destination,
+                    (
+                        "Results of mne-pipeline-hd"
+                        if derivatives
+                        else "Head-MRI transforms"
+                    ),
+                )
+            if derivatives or functions:
+                mri_folders = {
+                    project.meeg_to_fsmri.get(r.name): f"sub-{r.subject}"
+                    for r in recordings
+                    if project.meeg_to_fsmri.get(r.name) not in shared_mris
+                }
+                mri_folders |= {
+                    mri: f"tpl-{label}" if mri in shared_mris else f"sub-{label}"
+                    for mri, label in mri_subjects.items()
+                }
+            if derivatives:
+                kept = export_derivatives(
+                    project,
+                    trans_root,
+                    destination / "derivatives" / "mne-nodes",
+                    exported_paths,
+                    derivatives,
+                    mri_folders,
+                    daysback=anonymization["daysback"] if anonymization else None,
+                    overwrite=overwrite,
+                    progress=progress,
+                )
+                kept_files |= {Path("derivatives", "mne-nodes", file) for file in kept}
             if transforms:
-                # The default derivatives folder of MNE-Nodes and the path used by
-                # mne_nodes.backend.coregistration.trans_path
-                trans_root = root / "derivatives" / "mne-nodes"
-                _transforms_description(trans_root, destination)
+                # The path used by mne_nodes.backend.coregistration.trans_path
                 for path, source in transforms:
                     progress(f"Copying head-MRI transform: {path.basename}")
                     target = (
@@ -870,13 +985,62 @@ def export_project_bids(
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, target)
                     progress(f"Copied transform: {path.basename}", advance=True)
+            written = set()
+            if functions:
+                progress("Exporting the selected functions...")
+                code = Path("code", "mne-nodes")
+                first = plugin = plugin_name("export" if anonymize else project.name)
+                number = 1
+                while not overwrite and any(
+                    (destination / code / name).exists()
+                    for name in (plugin, f"{plugin}.json")
+                ):
+                    number += 1
+                    plugin = f"{first}_{number}"
+                write_plugin(
+                    project,
+                    functions,
+                    root / code / plugin,
+                    exported_paths,
+                    mri_folders,
+                    event_ids,
+                    {name: raw.orig_format for name, raw in raws.items()},
+                    None if anonymize else project.name,
+                    daysback=anonymization["daysback"] if anonymization else None,
+                    progress=progress,
+                )
+                written = {
+                    destination / "derivatives" / "mne-nodes" / path
+                    for path in _relative_files(trans_root)
+                }
             progress("Finalizing BIDS dataset...")
             _publish(
                 root,
                 destination,
                 overwrite=overwrite,
                 delete_other_files=delete_other_files,
-                kept_files=frozenset().union(*(files for _, files in skipped.values())),
+                kept_files=kept_files,
+                merged_files={profile},
+            )
+    if functions:
+        progress("Creating the pipeline of mne-nodes...")
+        folder = destination / code / plugin
+        result = create_pipeline(
+            destination,
+            folder / f"{plugin}_config.json",
+            folder.with_suffix(".json"),
+            functions,
+            [_first_split(path, destination) for path in exported_paths.values()],
+            written,
+        )
+        logger().info(
+            f"Pipeline for mne-nodes: {folder.with_suffix('.json')}, its plugin: "
+            f"{folder}. {result['current']} exported results count as computed."
+        )
+        if result["other"]:
+            logger().warning(
+                "mne-nodes would compute these results again: "
+                + ", ".join(result["other"])
             )
     progress("BIDS export complete.", advance=True)
     logger().info(f"BIDS export complete: {destination}")

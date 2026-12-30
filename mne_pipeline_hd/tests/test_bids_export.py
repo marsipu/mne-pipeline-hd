@@ -17,7 +17,19 @@ from mne_pipeline_hd.pipeline.bids import (
     BIDSRecording,
     bids_mapping_from_pattern,
 )
+from mne_pipeline_hd.pipeline.node_plugin import HDFunction
 from mne_pipeline_hd.pipeline.project import Project
+
+
+@pytest.fixture(autouse=True)
+def saved_results(monkeypatch):
+    """Saved results, which are otherwise searched in the folders of a project."""
+    counts = {}
+    module = "mne_pipeline_hd.gui.bids_export"
+    monkeypatch.setattr(f"{module}.available_derivatives", lambda project: counts)
+    monkeypatch.setattr(f"{module}.default_node", lambda project, key: "make_epochs")
+    monkeypatch.setattr(f"{module}.selected_nodes", lambda project: ([], {}))
+    return counts
 
 
 def _dialog(qtbot, names=None):
@@ -270,6 +282,51 @@ def test_existing_dataset_options_forwarded(qtbot, monkeypatch, tmp_path):
     answer = QMessageBox.Yes
     export()
     assert len(captured) == 3
+
+
+def test_derivatives_forwarded(qtbot, monkeypatch, tmp_path, saved_results):
+    saved_results.update({"epochs": 1, "epochs_eog": 1})
+    _parent, dialog = _dialog(qtbot)
+    dialog.destination.setText(str(tmp_path / "bids"))
+    captured, warnings = [], []
+    monkeypatch.setattr(
+        "mne_pipeline_hd.gui.bids_export.WorkerDialog",
+        lambda *args, **kwargs: (
+            captured.append((kwargs["derivatives"], kwargs["export_functions"]))
+            or SimpleNamespace(
+                thread_finished=SimpleNamespace(connect=lambda slot: None)
+            )
+        ),
+    )
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    dialog.project.export_bids = lambda **kwargs: None
+    dialog._export()
+    assert captured == [({}, False)]
+    for row in range(2):
+        dialog.derivatives.item(row, 0).setCheckState(Qt.Checked)
+    dialog._export()
+    assert "same file" in warnings[0]
+    dialog.derivatives.item(1, 2).setText("eog")
+    dialog._export()
+    assert captured[1:] == [({"epochs": "make_epochs", "epochs_eog": "eog"}, False)]
+
+    # The pipeline is exported by default with the results of its functions.
+    function = HDFunction("epoch_raw", "MEEG", "operations", None, {})
+    function.outputs = function.results = ["epochs"]
+    monkeypatch.setattr(
+        "mne_pipeline_hd.gui.bids_export.selected_nodes",
+        lambda project: ([function], {"tfr": "a reason"}),
+    )
+    _parent2, dialog = _dialog(qtbot)
+    dialog.destination.setText(str(tmp_path / "bids"))
+    dialog.project.export_bids = lambda **kwargs: None
+    assert dialog.functions.item(1, 2).text() == "a reason"
+    dialog._export()
+    assert captured[2:] == [({"epochs": "hd_epoch_raw"}, True)]
+    dialog.export_functions.setChecked(False)
+    dialog._export()
+    assert captured[3:] == [({}, False)]
+    assert dialog.derivatives.item(0, 2).text() == "make_epochs"
 
 
 @pytest.mark.parametrize("released_mne_nodes", [False, True])
@@ -598,6 +655,8 @@ def test_project_export_api(monkeypatch, tmp_path):
                 "overwrite": False,
                 "delete_other_files": False,
                 "copy_watershed": False,
+                "derivatives": None,
+                "export_functions": False,
             },
         )
     ]

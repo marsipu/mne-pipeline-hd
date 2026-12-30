@@ -50,6 +50,7 @@ def bids_project(tmp_path):
         meeg_to_erm={},
         meeg_bad_channels={},
         meeg_event_id={},
+        sel_event_id={},
         meeg_event_id_path=str(event_id_path),
     )
 
