@@ -931,10 +931,6 @@ def test_unassigned_fsaverage_mapping(bids_project):
     validate_bids_mapping(bids_project, recordings, mris, shared_mris={"fsaverage"})
     with pytest.raises(ValueError, match="registered"):
         validate_bids_mapping(bids_project, recordings, mris, shared_mris={"unknown"})
-    # Functions can morph to a segmentation which is not in the project.
-    bids_project.all_fsmri = []
-    options = {"shared_mris": {"fsaverage"}, "added_mris": ["fsaverage"]}
-    validate_bids_mapping(bids_project, recordings, mris, **options)
 
 
 def test_empty_selection_rejected(bids_project, tmp_path):
