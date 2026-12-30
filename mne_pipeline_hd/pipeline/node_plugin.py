@@ -792,6 +792,14 @@ def result_nodes(functions):
     }
 
 
+def computes_bem(functions):
+    """Return whether a node computes a BEM, which needs the surfaces for it."""
+    return any(
+        "bem_solution" in function.outputs and function.reason is None
+        for function in functions
+    )
+
+
 def saved_outputs(functions):
     """Return the outputs to save of each function, by the name of its node.
 

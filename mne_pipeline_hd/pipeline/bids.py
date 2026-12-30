@@ -39,6 +39,7 @@ from mne_pipeline_hd.pipeline.bids_derivatives import (
 )
 from mne_pipeline_hd.pipeline.node_pipeline import create_pipeline
 from mne_pipeline_hd.pipeline.node_plugin import (
+    computes_bem,
     plugin_name,
     selected_nodes,
     write_plugin,
@@ -645,10 +646,7 @@ def export_project_bids(
                     f"{function.reason}."
                 )
         # Nodes computing a BEM need its surfaces.
-        copy_watershed = copy_watershed or any(
-            "bem_solution" in function.outputs and function.reason is None
-            for function in functions
-        )
+        copy_watershed = copy_watershed or computes_bem(functions)
         if not functions:
             raise ValueError("None of the selected functions can be exported as nodes.")
         # Morphing needs the surfaces of the segmentation it morphs to.

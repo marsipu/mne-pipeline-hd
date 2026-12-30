@@ -14,6 +14,10 @@ steps of the export:
 #. **Destination**: choose the folder, what happens to existing files, and whether to
    anonymize the recordings.
 
+The main window stays usable while the dialog is open. When you select or deselect
+functions or change the parameter preset there, the dialog updates its functions and
+their saved results. Changing the project closes it.
+
 The source project is not modified. Select a new or empty destination directory,
 or an existing BIDS dataset (see `Exporting into an existing dataset`_). The
 destination is changed only after the complete export has been prepared.
@@ -269,8 +273,8 @@ The export includes:
 * Optionally the ``bem/watershed`` folder and the BEM surfaces ``brain.surf``,
   ``inner_skull.surf``, ``outer_skull.surf`` and ``outer_skin.surf`` in ``bem`` of
   each exported segmentation, with
-  **Copy watershed BEM with FreeSurfer segmentations** (off by default, always on if
-  an exported function computes the BEM). The original
+  **Copy watershed BEM with FreeSurfer segmentations** (off by default, always on
+  and grayed out if an exported function computes the BEM). The original
   FreeSurfer subject name at the start of the file names is replaced by the exported
   folder name, e.g. ``sub-001_inner_skull_surface``. Missing or
   unreadable BEM surfaces are created from the watershed folder. Segmentations
