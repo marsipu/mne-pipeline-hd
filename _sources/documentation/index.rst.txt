@@ -1,98 +1,16 @@
-Exporting a project to BIDS and MNE-Nodes
-=========================================
+Exporting a project to BIDS
+==========================
 
-Choose **Export > Export project to BIDS and mne-nodes** to copy a project using
-MNE-BIDS, together with its pipeline for MNE-Nodes. The tabs of the dialog are the
-steps of the export:
-
-#. **Recordings**: check the recordings and MRIs to export and review their labels.
-#. **Functions**: the functions selected in the main window become a pipeline (see
-   `Continuing in MNE-Nodes`_). Uncheck **Export the functions as a pipeline** to
-   export only the dataset.
-#. **Saved results**: check the results of the active parameter preset to export.
-   Results of the exported functions are checked already.
-#. **Destination**: choose the folder, what happens to existing files, and whether to
-   anonymize the recordings.
-
-The source project is not modified. Select a new or empty destination directory,
-or an existing BIDS dataset (see `Exporting into an existing dataset`_). The
-destination is changed only after the complete export has been prepared.
+Choose **Export > Export project to BIDS** to copy a project using MNE-BIDS.
+The source project is not modified. Select a new or empty destination directory;
+existing datasets are never overwritten or merged. The destination is published
+only after the complete export succeeds.
 
 The export WorkerDialog shows stage-based progress for reading recording
 metadata, session/coordinate preparation, empty-room and participant recordings,
 FreeSurfer reconstructions, transforms and final publication. Large individual
 recordings or FreeSurfer directories can take time without advancing the bar;
 progress counts completed work items, not bytes or estimated time.
-
-Exporting into an existing dataset
-----------------------------------
-
-A destination that is not empty must contain a ``dataset_description.json``, and must
-not contain the project or FreeSurfer source folders. Two independent options, both
-off by default, control what happens to the files already in it:
-
-* **Overwrite existing files** replaces files that are also part of this export.
-  Otherwise they are kept and only missing files are added. Recordings which are
-  completely exported already are then not copied again. This includes
-  ``README`` and ``dataset_description.json``, so changed dataset-description
-  entries only take effect with this option.
-* **Delete files not part of this export** permanently deletes all files this
-  export would not write, after a confirmation. This includes derivatives from other
-  software, and unchecked recordings or MRIs.
-  Hidden top-level entries such as ``.git`` or ``.bidsignore`` are kept, and
-  linked directories are not followed. Otherwise all these files are kept.
-
-``participants.tsv`` and ``*_scans.tsv`` are always merged row by row, so that they
-list both kept and newly exported data. For entries in both tables the new values are
-used only when overwriting; additional columns are preserved. Entries that are not
-part of this export are removed only when deleting other files.
-
-The complete export is prepared before any existing file is changed, so a failed
-export leaves the existing dataset unchanged. An error while the prepared files are
-moved into the dataset (for example a file opened by another program) can leave it
-partially updated; repeat the export in this case. When labels were changed since the
-last export, files with the previous labels remain unless other files are deleted.
-Anonymization determines its date shift for each export, so relative timing between
-kept and newly exported recordings may not be preserved.
-
-Continuing in MNE-Nodes
------------------------
-
-Before the export, select the functions and the parameter preset which computed your
-results in the main window. Each function becomes a node ``hd_<function>``, which runs
-the unchanged function with the current parameters, event IDs, bad channels and
-excluded ICA components. The exported results count as already computed by these nodes.
-
-Open the pipeline ``code/mne-nodes/hd_<project>.json`` of the dataset in MNE-Nodes. If
-it asks for the plugin, select the folder ``hd_<project>`` next to it. MNE-Pipeline-HD
-must be installed in the same environment. In existing datasets, a number is added to
-the names unless **Overwrite existing files** is checked.
-
-* Functions which use other recordings with ``MEEG(...)`` become nodes of subjects. They
-  get all recordings of the subject in the dataset, and all of these get the same
-  result. Their saved results are not exported, since MNE-Pipeline-HD computes them for
-  each recording, which can depend on the order.
-* Functions for the whole project, e.g. comparisons of groups, become nodes of all
-  selected groups. Functions which load another project are not exported.
-* Nodes of subjects and all groups need a version of MNE-Nodes which provides them.
-  Otherwise, and for other functions which can't run as nodes, the nodes return saved
-  results which are exportable, also after you computed the data before them again. The
-  same applies to functions which need the data of such functions.
-* The selected groups become custom groups of MNE-Nodes, also in anonymized exports, and
-  functions for groups become nodes of groups. They need a version of MNE-Nodes which
-  provides ``current_group``. Files they write to the folder for grand averages are in
-  ``derivatives/hd_<project>/grand_averages``.
-* The basic functions for grand averages of evokeds, source estimates and label time
-  courses average the recordings of each subject first, so that all subjects count
-  equally. Turn off ``average_subjects`` to weight all recordings equally as
-  MNE-Pipeline-HD does.
-* If a function morphs to another segmentation, e.g. ``fsaverage``, this is exported as a
-  shared template.
-* If only some recordings have an empty-room recording, the nodes run without it.
-
-The selected event IDs become conditions of MNE-Nodes. Recordings with different event
-IDs or selections get different condition sets. Selections which are Python code can't
-be converted and are reported.
 
 Dataset description
 -------------------
@@ -230,23 +148,21 @@ infers any sessions left blank.
 Exported data
 -------------
 
-By default the entire project is exported. Uncheck recordings or FreeSurfer subjects
-in the first column of the tables to exclude them. **Select all** and **Select none**
-above each table change all of its rows.
+By default the entire project is exported. Enable **Export selected items only
+(checked rows)** to use the checkboxes in the first column of each table.
 Recording and FreeSurfer selections are independent: selecting a recording does
 not force its MRI to be exported. Included MRIs must still have consistent BIDS
-subject labels. If any recording is excluded, only empty-room recordings assigned to
-included recordings are exported; otherwise all of them are.
-Files of excluded items which already exist in the destination are kept, unless
-**Delete files not part of this export** is enabled.
+subject labels. Only empty-room recordings assigned to included recordings are
+automatically included in this mode; unrelated empty-room recordings are omitted.
 Unselected files are not opened or required to exist. Selecting only FreeSurfer
 subjects is supported; an entirely empty selection is rejected. Session inference
-also respects the selection. Regex application still
+also respects the selection when the toggle is enabled. Regex application still
 operates on all rows.
 
 The export includes:
 
-* All checked original MEG/EEG recordings. MNE-BIDS writes
+* All original MEG/EEG recordings by default, or checked recordings in selection
+  mode. MNE-BIDS writes
   available recording metadata, annotations, channel information, digitization
   and participant information. Project bad-channel assignments are included.
   EEG/iEEG recordings stored as FIF are converted to BrainVision using pybv.
@@ -256,8 +172,8 @@ The export includes:
   in-memory mapping or just labels selected for epoching. Save event-ID edits
   before exporting. A missing or invalid event-ID JSON file fails the export
   explicitly. Unlabelled event codes receive ``event/<code>`` descriptions.
-* Original empty-room recordings, including unassigned recordings if no recording
-  is excluded, under ``sub-emptyroom``. Measurement dates are required. Recordings sharing a date
+* All original empty-room recordings, including unassigned recordings, under
+  ``sub-emptyroom``. Measurement dates are required. Recordings sharing a date
   have distinct run numbers. Assigned recordings are linked through MNE-BIDS'
   ``AssociatedEmptyRoom`` metadata.
 * Available ``mri/T1.mgz`` images as BIDS T1w images. These are reconstructed T1
@@ -265,29 +181,13 @@ The export includes:
 * Native FreeSurfer ``mri``, ``surf``, ``label``, ``stats`` and ``scripts``
   directories in ``derivatives/freesurfer/sub-<label>``. Pipeline source models,
   BEM solutions and other files outside these reconstruction directories are
-  excluded, unless they are exported as saved results.
-* Optionally the ``bem/watershed`` folder and the BEM surfaces ``brain.surf``,
-  ``inner_skull.surf``, ``outer_skull.surf`` and ``outer_skin.surf`` in ``bem`` of
-  each exported segmentation, with
-  **Copy watershed BEM with FreeSurfer segmentations** (off by default, always on if
-  an exported function computes the BEM). The original
-  FreeSurfer subject name at the start of the file names is replaced by the exported
-  folder name, e.g. ``sub-001_inner_skull_surface``. Missing or
-  unreadable BEM surfaces are created from the watershed folder. Segmentations
-  without this folder are exported without it and a warning is logged.
+  excluded.
 * Existing recording-specific ``*-trans.fif`` files in
-  ``derivatives/mne-nodes``, where MNE-Nodes finds them automatically, for example
-  ``sub-001/ses-01/meg/sub-001_ses-01_task-rest_run-01_trans.fif``.
+  ``derivatives/mne-pipeline-hd`` under their BIDS subject/session/task/run names.
   These remain native MNE transforms, not a standardized BIDS transform format.
-  In an existing dataset, **Overwrite existing files** also replaces transforms saved
-  by MNE-Nodes for the same recordings. The ``dataset_description.json`` of an
-  existing ``derivatives/mne-nodes`` folder is always kept.
 
-* The saved results checked in the dialog, in ``derivatives/mne-nodes``. Dipoles,
-  connectivity and grand averages can't be exported, and label time courses only with the
-  Python API together with the functions.
-
-Plots are not copied. Missing optional
+No epochs, evokeds, ICA, filtered recordings, covariance matrices, forward/inverse
+solutions, plots or other pipeline derivatives are copied. Missing optional
 events, T1 images or transforms are not generated. Missing original recordings
 or registered FreeSurfer reconstructions fail the export explicitly.
 
@@ -308,20 +208,15 @@ Python API
 ----------
 
 ``project.export_bids(destination, recordings=None, mri_subjects=None,
-anonymize=False)`` exports the same data without opening the dialog. The keyword
-arguments ``overwrite``, ``delete_other_files`` and ``copy_watershed`` (all ``False``
-by default) correspond to the options described above; there is no confirmation
-before deleting files. ``export_functions=True`` exports the selected functions, and
-``derivatives`` maps the saved results to their nodes, e.g. those from
-``mne_pipeline_hd.pipeline.node_plugin.result_nodes``. Use
+anonymize=False)`` exports the same data without opening the dialog. Use
 ``default_bids_mapping(project)`` from ``mne_pipeline_hd.pipeline.bids`` to obtain
 editable ``BIDSRecording`` objects and the FreeSurfer-name-to-BIDS-subject mapping.
 
 Exporting custom functions to MNE-Nodes
 ---------------------------------------
 
-This command is independent of the export dialog. It rewrites some custom functions
-into a path-loaded MNE-Nodes plugin, which doesn't need MNE-Pipeline-HD to run. The output directory must already exist and must not contain
+An experimental command exports some custom functions to a path-loaded
+MNE-Nodes plugin. The output directory must already exist and must not contain
 the output files. For example, from a command prompt::
 
     python -m mne_pipeline_hd.pipeline.mne_nodes_export diss_funcs.py diss_funcs_functions.csv output --parameters diss_funcs_parameters.csv
