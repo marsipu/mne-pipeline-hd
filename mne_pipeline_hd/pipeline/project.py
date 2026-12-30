@@ -212,7 +212,6 @@ class Project:
         delete_other_files=False,
         copy_watershed=False,
         derivatives=None,
-        export_functions=False,
     ):
         """Export original data, FreeSurfer files and saved results to BIDS."""
         from mne_pipeline_hd.pipeline.bids import export_project_bids
@@ -231,7 +230,6 @@ class Project:
             delete_other_files=delete_other_files,
             copy_watershed=copy_watershed,
             derivatives=derivatives,
-            export_functions=export_functions,
         )
 
     def load_lists(self):

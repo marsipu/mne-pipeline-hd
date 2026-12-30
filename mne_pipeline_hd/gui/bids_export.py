@@ -48,7 +48,6 @@ from mne_pipeline_hd.pipeline.bids_derivatives import (
     default_node,
     validate_derivatives,
 )
-from mne_pipeline_hd.pipeline.node_plugin import result_nodes, selected_nodes
 
 
 class CheckBoxDelegate(QStyledItemDelegate):
@@ -127,10 +126,10 @@ class DatasetDescriptionDialog(QDialog):
 
 
 class BIDSExportDialog(QDialog):
-    """Export a project as a BIDS dataset with a pipeline for mne-nodes.
+    """Export a project as a BIDS dataset for mne-nodes.
 
-    The tabs are the steps of the export: the recordings, the functions which become
-    the pipeline, their saved results and the destination.
+    The tabs are the steps of the export: the recordings, the saved results and the
+    destination.
     """
 
     def __init__(self, main_win):
@@ -143,14 +142,11 @@ class BIDSExportDialog(QDialog):
         self.tabs = QTabWidget()
         main_layout.addWidget(self.tabs)
         self._add_recordings()
-        self._add_functions()
         self._add_derivatives()
         self._add_destination()
         self.export_button = QPushButton("Export project")
         self.export_button.clicked.connect(self._export)
         main_layout.addWidget(self.export_button)
-        # The pipeline is exported by default, if there are functions for it.
-        self.export_functions.setChecked(self.export_functions.isEnabled())
         self.resize(1000, 750)
         self.open()
 
@@ -324,45 +320,6 @@ class BIDSExportDialog(QDialog):
         layout.addWidget(warning)
         layout.addStretch()
 
-    def _add_functions(self):
-        """Add the step to export the selected functions as a pipeline."""
-        layout = self._add_tab("Functions")
-        functions, skipped = selected_nodes(self.project)
-        self.nodes = result_nodes(functions)
-        help_label = QLabel(
-            "The functions selected in the main window become a pipeline of mne-nodes, "
-            "with the parameters of the active preset. Their saved results count as "
-            "computed, so select the functions and the preset which computed them "
-            "before the export. mne-pipeline-hd must be installed together with "
-            "mne-nodes to run the pipeline."
-        )
-        help_label.setWordWrap(True)
-        layout.addWidget(help_label)
-        self.export_functions = QCheckBox("Export the functions as a pipeline")
-        self.export_functions.setEnabled(bool(functions))
-        self.export_functions.toggled.connect(self._functions_toggled)
-        layout.addWidget(self.export_functions)
-        rows = [
-            (
-                function.name,
-                "Node" if function.reason is None else "Node with its saved results",
-                function.reason or "",
-            )
-            for function in functions
-        ]
-        rows += [(name, "Not exported", reason) for name, reason in skipped.items()]
-        if not rows:
-            layout.addWidget(QLabel("No functions are selected in the main window."))
-        self.functions = QTableWidget(len(rows), 3)
-        self.functions.setHorizontalHeaderLabels(["Function", "In mne-nodes", "Reason"])
-        self.functions.setEditTriggers(QTableWidget.NoEditTriggers)
-        for row, texts in enumerate(rows):
-            for column, text in enumerate(texts):
-                self.functions.setItem(row, column, QTableWidgetItem(text))
-        self.functions.resizeColumnsToContents()
-        self.functions.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.functions, 1)
-
     def _add_derivatives(self):
         """Add the step to select saved results."""
         layout = self._add_tab("Saved results")
@@ -386,8 +343,8 @@ class BIDSExportDialog(QDialog):
         self.derivatives.setItemDelegate(CheckBoxDelegate(self.derivatives))
         help_label = QLabel(
             "mne-nodes finds saved results by the name of the node computing them. "
-            "Results of the exported functions have their nodes already. For others, "
-            "enter the node names of your own pipeline."
+            "Enter the node names of your pipeline. Functions are not exported, see "
+            "the documentation for how to rewrite them for mne-nodes."
             if counts
             else "The active parameter preset has no saved results."
         )
@@ -400,20 +357,6 @@ class BIDSExportDialog(QDialog):
         layout.addWidget(help_label)
         layout.addLayout(self._select_buttons(self.derivatives))
         layout.addWidget(self.derivatives, 1)
-
-    def _functions_toggled(self, checked):
-        """Use the nodes of the exported functions for their saved results."""
-        nodes = self.nodes if checked else {}
-        for row in range(self.derivatives.rowCount()):
-            item = self.derivatives.item(row, 0)
-            key = item.data(Qt.UserRole)
-            if key in nodes:
-                item.setCheckState(Qt.Checked)
-            self.derivatives.item(row, 2).setText(
-                nodes.get(key) or default_node(self.project, key)
-            )
-            if not checked and key in self.nodes:
-                item.setCheckState(Qt.Unchecked)
 
     def _selected_derivatives(self):
         """Return the node of each checked result."""
@@ -635,7 +578,7 @@ class BIDSExportDialog(QDialog):
     def _export(self):
         destination = self.destination.text().strip()
         if not destination:
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentIndex(2)
             QMessageBox.warning(self, "BIDS export", "Set a destination directory.")
             return
         recordings, mri_subjects = self._mapping(selected=True)
@@ -657,7 +600,7 @@ class BIDSExportDialog(QDialog):
         try:
             validate_derivatives(derivatives)
         except ValueError as error:
-            self.tabs.setCurrentIndex(2)
+            self.tabs.setCurrentIndex(1)
             QMessageBox.warning(self, "Invalid nodes", str(error))
             return
         if self.delete_other_files.isChecked() and not self._confirm_deletion(
@@ -679,7 +622,6 @@ class BIDSExportDialog(QDialog):
             delete_other_files=self.delete_other_files.isChecked(),
             copy_watershed=self.copy_watershed.isChecked(),
             derivatives=derivatives,
-            export_functions=self.export_functions.isChecked(),
             title="Exporting project to BIDS",
             show_console=True,
             return_exception=True,
