@@ -10,7 +10,8 @@ import nibabel as nib
 import numpy as np
 import pandas as pd
 import pytest
-from mne_bids import BIDSPath, read_raw_bids
+from mne_bids import BIDSPath, read_raw_bids, write_raw_bids
+from mne_nodes.backend.coregistration import find_trans
 
 from mne_pipeline_hd.pipeline.bids import (
     BIDSRecording,
@@ -49,6 +50,7 @@ def bids_project(tmp_path):
         meeg_to_erm={},
         meeg_bad_channels={},
         meeg_event_id={},
+        sel_event_id={},
         meeg_event_id_path=str(event_id_path),
     )
 
@@ -221,11 +223,17 @@ def test_complete_export(bids_project, tmp_path, anonymize):
         assert (fs / "mri" / "T1.mgz").is_file()
         assert (fs / "surf" / "lh.white").read_text() == "native surface"
         assert not (fs / "bem").exists()
-    transforms = list(
-        (destination / "derivatives" / "mne-pipeline-hd").rglob("*-trans.fif")
-    )
-    assert len(transforms) == 1
-    assert transforms[0].name == "sub-001_ses-01_task-task_run-01-trans.fif"
+    trans_root = destination / "derivatives" / "mne-nodes"
+    transforms = list(destination.rglob("*trans.fif"))
+    assert transforms == [
+        trans_root / "sub-001/ses-01/meg/sub-001_ses-01_task-task_run-01_trans.fif"
+    ]
+    assert find_trans(first, trans_root) == transforms[0]
+    assert find_trans(second, trans_root) is None
+    description = json.loads((trans_root / "dataset_description.json").read_text())
+    assert description["DatasetType"] == "derivative"
+    assert description["GeneratedBy"] == [{"Name": "mne-pipeline-hd"}]
+    assert description["DatasetLinks"] == {"raw": "../.."}
     np.testing.assert_array_equal(
         mne.read_trans(transforms[0])["trans"],
         mne.read_trans(source / "original-mri-name-trans.fif")["trans"],
@@ -565,6 +573,20 @@ def test_selected_export(bids_project, tmp_path, include_mri):
     assert not list(destination.rglob("*excluded*"))
 
 
+def test_excluded_mri_keeps_unassigned_empty_room(bids_project, tmp_path):
+    project = bids_project
+    project.all_meeg = ["recording"]
+    project.all_erm = ["unassigned"]
+    project.all_fsmri = ["excluded-missing-mri"]
+    _raw(project, "recording")
+    _raw(project, "unassigned")
+    destination = tmp_path / "bids"
+    recordings = [BIDSRecording("recording", "001", task="rest")]
+    export_project_bids(project, destination, recordings, {}, selected_only=True)
+    assert (destination / "sub-emptyroom").is_dir()
+    assert not (destination / "derivatives" / "freesurfer").exists()
+
+
 def test_selected_mri_only_export(bids_project, tmp_path):
     project = bids_project
     _mri(project, "included-mri")
@@ -605,8 +627,300 @@ def test_shared_template_export(bids_project, tmp_path, mri_name):
     assert not list(destination.glob("sub-*/anat/*T1w*"))
     assert not (destination / "sub-fsaverage").exists()
     assert len(list(destination.rglob("*_meg.fif"))) == 2
-    assert len(list(destination.rglob("*-trans.fif"))) == 2
+    assert len(list(destination.rglob("*_trans.fif"))) == 2
     assert len(list((destination / "derivatives" / "freesurfer").glob("tpl-*"))) == 1
+
+
+def _table(path, key):
+    return pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False).set_index(key)
+
+
+@pytest.mark.parametrize("delete_other_files", [False, True])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_export_into_existing_dataset(
+    bids_project, tmp_path, overwrite, delete_other_files
+):
+    project = bids_project
+    project.all_meeg = ["a", "b"]
+    for name in project.all_meeg:
+        _raw(project, name)
+    _mri(project, "mri")
+    destination = tmp_path / "bids"
+
+    def export(recordings, **kwargs):
+        export_project_bids(
+            project,
+            destination,
+            [
+                BIDSRecording(name, subject, "rest", "01", run)
+                for name, subject, run in recordings
+            ],
+            {"mri": "001"},
+            selected_only=True,
+            **kwargs,
+        )
+
+    export([("a", "001", "1"), ("b", "old", "1")])
+    # Simulate edits, extra files and version control in the existing dataset.
+    readme = destination / "README"
+    readme.write_text("edited")
+    surface = destination / "derivatives/freesurfer/sub-001/surf/lh.white"
+    surface.write_text("edited")
+    other = destination / "derivatives" / "other" / "sub-001" / "result.txt"
+    other.parent.mkdir(parents=True)
+    other.write_text("result")
+    hidden = destination / ".git" / "config"
+    hidden.parent.mkdir()
+    hidden.write_text("config")
+    participants = destination / "participants.tsv"
+    table = _table(participants, "participant_id")
+    table["sex"] = "edited"
+    table["group"] = "control"
+    table.to_csv(participants, sep="\t")
+
+    export(
+        [("a", "001", "1"), ("b", "001", "2")],
+        overwrite=overwrite,
+        delete_other_files=delete_other_files,
+    )
+    assert (readme.read_text() == "edited") is not overwrite
+    assert surface.read_text() == ("native surface" if overwrite else "edited")
+    assert hidden.read_text() == "config"
+    # Other files are deleted including their empty directories.
+    assert other.exists() is not delete_other_files
+    assert (destination / "derivatives" / "other").exists() is not delete_other_files
+    assert (destination / "sub-old").exists() is not delete_other_files
+    # New files are always added.
+    meg = destination / "sub-001" / "ses-01" / "meg"
+    assert len(list(meg.glob("*_meg.fif"))) == 2
+    # Tables list exactly the recordings and participants in the dataset.
+    table = _table(participants, "participant_id")
+    assert set(table.index) == {
+        path.name for path in destination.glob("sub-*") if path.is_dir()
+    }
+    assert (table.loc["sub-001", "sex"] == "edited") is not overwrite
+    assert table.loc["sub-001", "group"] == "control"
+    scans = _table(
+        destination / "sub-001" / "ses-01" / "sub-001_ses-01_scans.tsv", "filename"
+    )
+    assert {name for name in scans.index if name.startswith("meg/")} == {
+        f"meg/{path.name}" for path in meg.glob("*_meg.fif")
+    }
+    for run in ("1", "2"):
+        read_raw_bids(
+            BIDSPath(
+                root=destination,
+                subject="001",
+                session="01",
+                task="rest",
+                run=run,
+                datatype="meg",
+            )
+        )
+    assert not list(tmp_path.glob(".bids-export-*"))
+
+
+@pytest.mark.parametrize("anonymize", [False, True])
+def test_existing_recordings_not_copied_again(
+    bids_project, tmp_path, monkeypatch, anonymize
+):
+    project = bids_project
+    project.all_meeg = ["meg", "eeg", "removed"]
+    project.all_erm = ["empty"]
+    project.meeg_to_erm = {"meg": "empty"}
+    project.meeg_to_fsmri = {"meg": "mri", "eeg": "mri"}
+    for name in ("meg", "removed", "empty"):
+        _raw(project, name)
+    _raw(project, "eeg", kind="eeg")
+    data_path = Path(project.data_path)
+    mne.write_events(data_path / "meg/meg_Default-eve.fif", np.array([[10, 0, 1]]))
+    for name in ("meg", "eeg"):
+        mne.write_trans(
+            data_path / name / "mri-trans.fif", mne.transforms.Transform("head", "mri")
+        )
+    _mri(project, "mri")
+    destination = tmp_path / "bids"
+    written = []
+
+    def write(raw, path, **kwargs):
+        written.append(Path(raw.filenames[0]).parent.name)
+        return write_raw_bids(raw, path, **kwargs)
+
+    monkeypatch.setattr("mne_pipeline_hd.pipeline.bids.write_raw_bids", write)
+
+    def export(names, mris, **kwargs):
+        written.clear()
+        # The run of a recording must not be mistaken for one without a run.
+        labels = {"meg": ("rest", ""), "eeg": ("eeg", ""), "removed": ("rest", "1")}
+        export_project_bids(
+            project,
+            destination,
+            [
+                BIDSRecording(name, "001", labels[name][0], "01", labels[name][1])
+                for name in names
+            ],
+            mris,
+            selected_only=True,
+            anonymize=anonymize,
+            **kwargs,
+        )
+
+    def contents():
+        return {
+            # Merged tables always have Unix line endings.
+            path.relative_to(destination)
+            .as_posix(): path.read_bytes()
+            .replace(b"\r\n", b"\n")
+            for path in destination.rglob("*")
+            if path.is_file()
+        }
+
+    export(["meg", "eeg", "removed"], {"mri": "001"})
+    assert sorted(written) == ["eeg", "empty", "meg", "removed"]
+    before = contents()
+    export(["meg", "eeg", "removed"], {"mri": "001"}, delete_other_files=True)
+    assert written == []
+    assert contents() == before
+
+    export(["meg", "eeg"], {}, delete_other_files=True)
+    assert written == []
+    after = contents()
+    scans = "sub-001/ses-01/sub-001_ses-01_scans.tsv"
+    assert set(after) == {
+        name
+        for name in before
+        if "freesurfer" not in name and "T1w" not in name and "run-1" not in name
+    }
+    assert all(after[name] == before[name] for name in after if name != scans)
+    assert set(_table(destination / scans, "filename").index) == {
+        name.removeprefix("sub-001/ses-01/")
+        for name in after
+        if name.startswith("sub-001") and name.endswith(("_meg.fif", ".vhdr"))
+    }
+
+    # Missing files are added again.
+    (events,) = destination.rglob("*_task-rest_*events.tsv")
+    events.unlink()
+    export(["meg", "eeg"], {})
+    assert written == ["empty", "meg"]
+    assert contents() == after
+    export(["meg", "eeg"], {}, overwrite=True)
+    assert len(written) == 3
+
+
+@pytest.mark.parametrize("failure", ["raw", "table", "source"])
+def test_existing_dataset_unchanged_on_failure(bids_project, tmp_path, failure):
+    project = bids_project
+    project.all_meeg = ["recording"]
+    _raw(project, "recording")
+    destination = tmp_path if failure == "source" else tmp_path / "bids"
+    destination.mkdir(exist_ok=True)
+    (destination / "dataset_description.json").write_text("{}")
+    (destination / "participants.tsv").write_text(
+        "wrong\nvalue\n" if failure == "table" else "participant_id\nsub-old\n"
+    )
+    if failure == "raw":
+        (Path(project.data_path) / "recording" / "recording-raw.fif").unlink()
+
+    def contents():
+        return {
+            path: path.read_bytes() for path in destination.rglob("*") if path.is_file()
+        }
+
+    before = contents()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        export_project_bids(
+            project, destination, overwrite=True, delete_other_files=True
+        )
+    assert contents() == before
+
+
+@pytest.mark.parametrize("delete_other_files", [False, True])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_transforms_in_existing_mne_nodes_derivatives(
+    bids_project, tmp_path, overwrite, delete_other_files
+):
+    project = bids_project
+    project.all_meeg = ["eeg"]
+    project.meeg_to_fsmri = {"eeg": "mri"}
+    _raw(project, "eeg", kind="eeg")
+    source = Path(project.data_path) / "eeg" / "mri-trans.fif"
+    mne.write_trans(source, mne.transforms.Transform("head", "mri"))
+    destination = tmp_path / "bids"
+
+    def export(**kwargs):
+        recordings = [BIDSRecording("eeg", "001", "rest", "01")]
+        export_project_bids(
+            project, destination, recordings, {}, selected_only=True, **kwargs
+        )
+
+    export()
+    root = destination / "derivatives" / "mne-nodes"
+    recording = BIDSPath(
+        root=destination, subject="001", session="01", task="rest", datatype="eeg"
+    )
+    trans = find_trans(recording, root)
+    # EEG is converted, but the transform is still a FIF file.
+    assert trans == root / "sub-001/ses-01/eeg/sub-001_ses-01_task-rest_trans.fif"
+    # MNE-Nodes describes its derivatives and may have changed the coregistration.
+    description = root / "dataset_description.json"
+    description.write_text('{"Name": "MNE-Nodes results"}')
+    changed = np.eye(4)
+    changed[0, 3] = 0.01
+    mne.write_trans(
+        trans, mne.transforms.Transform("head", "mri", changed), overwrite=True
+    )
+    export(overwrite=overwrite, delete_other_files=delete_other_files)
+    assert json.loads(description.read_text()) == {"Name": "MNE-Nodes results"}
+    np.testing.assert_allclose(
+        mne.read_trans(find_trans(recording, root))["trans"],
+        np.eye(4) if overwrite else changed,
+    )
+
+
+@pytest.mark.parametrize("copy_watershed", [False, True])
+def test_copy_watershed(bids_project, tmp_path, copy_watershed):
+    project = bids_project
+    for name in ("original", "template", "without"):
+        directory = _mri(project, name)
+        if name != "without":
+            watershed = directory / "bem" / "watershed"
+            watershed.mkdir()
+            (watershed / f"{name}_inner_skull_surface").write_text(name)
+            (watershed / "ws.mgz").write_text("ws")
+    # Edited surfaces are kept, missing ones are created from the watershed folder.
+    bem = Path(project.ct.subjects_dir) / "original" / "bem"
+    (bem / "inner_skull.surf").write_text("edited")
+    destination = tmp_path / "bids"
+    export_project_bids(
+        project,
+        destination,
+        [],
+        {"original": "001", "template": "average", "without": "002"},
+        shared_mris={"template"},
+        copy_watershed=copy_watershed,
+    )
+    root = destination / "derivatives" / "freesurfer"
+    files = {
+        path.relative_to(root).as_posix() for path in root.glob("*/bem/**/*.*")
+    } | {path.relative_to(root).as_posix() for path in root.glob("*/bem/**/*_surface")}
+    assert files == (
+        {
+            "sub-001/bem/inner_skull.surf",
+            "sub-001/bem/watershed/sub-001_inner_skull_surface",
+            "sub-001/bem/watershed/ws.mgz",
+            "tpl-average/bem/inner_skull.surf",
+            "tpl-average/bem/watershed/tpl-average_inner_skull_surface",
+            "tpl-average/bem/watershed/ws.mgz",
+        }
+        if copy_watershed
+        else set()
+    )
+    if copy_watershed:
+        for folder, content in (("sub-001", "edited"), ("tpl-average", "template")):
+            surface = root / folder / "bem" / "inner_skull.surf"
+            assert surface.read_text() == content
+    assert (root / "sub-002" / "surf").is_dir()
 
 
 def test_unassigned_fsaverage_mapping(bids_project):
@@ -617,6 +931,10 @@ def test_unassigned_fsaverage_mapping(bids_project):
     validate_bids_mapping(bids_project, recordings, mris, shared_mris={"fsaverage"})
     with pytest.raises(ValueError, match="registered"):
         validate_bids_mapping(bids_project, recordings, mris, shared_mris={"unknown"})
+    # Functions can morph to a segmentation which is not in the project.
+    bids_project.all_fsmri = []
+    options = {"shared_mris": {"fsaverage"}, "added_mris": ["fsaverage"]}
+    validate_bids_mapping(bids_project, recordings, mris, **options)
 
 
 def test_empty_selection_rejected(bids_project, tmp_path):

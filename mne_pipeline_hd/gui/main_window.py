@@ -279,7 +279,9 @@ class MainWindow(QMainWindow):
 
         export_menu = self.menuBar().addMenu("&Export")
         export_menu.addAction("Export MEEG", partial(ExportDialog, self))
-        export_menu.addAction("Export project to BIDS", partial(BIDSExportDialog, self))
+        export_menu.addAction(
+            "Export project to BIDS and mne-nodes", partial(BIDSExportDialog, self)
+        )
 
         prep_menu = self.menuBar().addMenu("&Preparation")
         prep_menu.addAction("Subject-Wizard", partial(SubjectWizard, self))

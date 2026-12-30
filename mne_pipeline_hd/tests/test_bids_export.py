@@ -3,6 +3,7 @@
 import sys
 from datetime import UTC, datetime
 from functools import partial
+from importlib.util import find_spec
 from threading import Event, get_ident
 from types import SimpleNamespace
 
@@ -16,7 +17,19 @@ from mne_pipeline_hd.pipeline.bids import (
     BIDSRecording,
     bids_mapping_from_pattern,
 )
+from mne_pipeline_hd.pipeline.node_plugin import HDFunction
 from mne_pipeline_hd.pipeline.project import Project
+
+
+@pytest.fixture(autouse=True)
+def saved_results(monkeypatch):
+    """Saved results, which are otherwise searched in the folders of a project."""
+    counts = {}
+    module = "mne_pipeline_hd.gui.bids_export"
+    monkeypatch.setattr(f"{module}.available_derivatives", lambda project: counts)
+    monkeypatch.setattr(f"{module}.default_node", lambda project, key: "make_epochs")
+    monkeypatch.setattr(f"{module}.selected_nodes", lambda project: ([], {}))
+    return counts
 
 
 def _dialog(qtbot, names=None):
@@ -32,6 +45,13 @@ def _dialog(qtbot, names=None):
     qtbot.addWidget(parent)
     dialog = BIDSExportDialog(parent)
     return parent, dialog
+
+
+def _patch_read_info(monkeypatch, function):
+    """Replace reading recording headers for all versions of mne-nodes."""
+    monkeypatch.setattr("mne.io.read_info", function)
+    if find_spec("mne_nodes.backend.fif_header") is not None:
+        monkeypatch.setattr("mne_nodes.backend.fif_header.read_fif_info", function)
 
 
 def test_bids_dialog_mapping(qtbot, monkeypatch, tmp_path):
@@ -160,11 +180,16 @@ def test_selection_mapping(qtbot):
     _parent, dialog = _dialog(qtbot, ["first", "second"])
     dialog.recordings.item(1, 0).setCheckState(Qt.Unchecked)
     dialog.mris.item(0, 0).setCheckState(Qt.Unchecked)
-    assert not dialog.selected_only.isChecked()
     assert len(dialog._mapping()[0]) == 2
-    dialog.selected_only.setChecked(True)
     recordings, mris = dialog._mapping(selected=True)
     assert [recording.name for recording in recordings] == ["first"]
+    assert mris == {}
+    # Select all recordings, but no MRIs. Simulated mouse clicks miss these buttons
+    # on macOS, so trigger them directly.
+    dialog.select_buttons[0].click()
+    dialog.select_buttons[3].click()
+    recordings, mris = dialog._mapping(selected=True)
+    assert len(recordings) == 2
     assert mris == {}
 
 
@@ -191,29 +216,125 @@ def test_shared_template_dialog(qtbot):
     assert dialog._shared_mris() == frozenset({"fsaverage"})
 
 
-def test_export_selection_forwarded(qtbot, monkeypatch, tmp_path):
+@pytest.mark.parametrize("names", [["first"], ["first", "second"]])
+def test_export_selection_forwarded(qtbot, monkeypatch, tmp_path, names):
     _parent, dialog = _dialog(qtbot, ["first", "second"])
-    dialog.selected_only.setChecked(True)
-    dialog.recordings.item(1, 0).setCheckState(Qt.Unchecked)
+    if "second" not in names:
+        dialog.recordings.item(1, 0).setCheckState(Qt.Unchecked)
     dialog.mris.item(0, 0).setCheckState(Qt.Unchecked)
     dialog.destination.setText(str(tmp_path / "bids"))
     captured = []
     monkeypatch.setattr(
         "mne_pipeline_hd.gui.bids_export.WorkerDialog",
-        lambda *args, **kwargs: captured.append(kwargs)
-        or SimpleNamespace(thread_finished=SimpleNamespace(connect=lambda slot: None)),
+        lambda *args, **kwargs: (
+            captured.append(kwargs)
+            or SimpleNamespace(
+                thread_finished=SimpleNamespace(connect=lambda slot: None)
+            )
+        ),
     )
     dialog.project.export_bids = lambda **kwargs: None
     qtbot.mouseClick(dialog.export_button, Qt.LeftButton)
     assert captured[0]["selected_only"] is True
-    assert [recording.name for recording in captured[0]["recordings"]] == ["first"]
+    assert [recording.name for recording in captured[0]["recordings"]] == names
     assert captured[0]["mri_subjects"] == {}
 
 
-def test_session_inference_selection_updates_correct_row(qtbot, monkeypatch, tmp_path):
+def test_existing_dataset_options_forwarded(qtbot, monkeypatch, tmp_path):
+    _parent, dialog = _dialog(qtbot)
+    destination = tmp_path / "bids"
+    dialog.destination.setText(str(destination))
+    captured, questions = [], []
+    answer = QMessageBox.No
+    monkeypatch.setattr(
+        "mne_pipeline_hd.gui.bids_export.WorkerDialog",
+        lambda *args, **kwargs: (
+            captured.append(kwargs)
+            or SimpleNamespace(
+                thread_finished=SimpleNamespace(connect=lambda slot: None)
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args: questions.append(args[2]) or answer
+    )
+    dialog.project.export_bids = lambda **kwargs: None
+    options = ("overwrite", "delete_other_files", "copy_watershed")
+
+    def export():
+        dialog.export_button.setEnabled(True)
+        qtbot.mouseClick(dialog.export_button, Qt.LeftButton)
+
+    export()
+    assert [captured[-1][option] for option in options] == [False] * 3
+    for option in options:
+        getattr(dialog, option).setChecked(True)
+    # Nothing can be deleted in a new directory
+    export()
+    assert [captured[-1][option] for option in options] == [True] * 3
+    assert questions == []
+    destination.mkdir()
+    (destination / "dataset_description.json").write_text("{}")
+    export()
+    assert str(destination) in questions[0]
+    assert len(captured) == 2
+    assert dialog.export_button.isEnabled()
+    answer = QMessageBox.Yes
+    export()
+    assert len(captured) == 3
+
+
+def test_derivatives_forwarded(qtbot, monkeypatch, tmp_path, saved_results):
+    saved_results.update({"epochs": 1, "epochs_eog": 1})
+    _parent, dialog = _dialog(qtbot)
+    dialog.destination.setText(str(tmp_path / "bids"))
+    captured, warnings = [], []
+    monkeypatch.setattr(
+        "mne_pipeline_hd.gui.bids_export.WorkerDialog",
+        lambda *args, **kwargs: (
+            captured.append((kwargs["derivatives"], kwargs["export_functions"]))
+            or SimpleNamespace(
+                thread_finished=SimpleNamespace(connect=lambda slot: None)
+            )
+        ),
+    )
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    dialog.project.export_bids = lambda **kwargs: None
+    dialog._export()
+    assert captured == [({}, False)]
+    for row in range(2):
+        dialog.derivatives.item(row, 0).setCheckState(Qt.Checked)
+    dialog._export()
+    assert "same file" in warnings[0]
+    dialog.derivatives.item(1, 2).setText("eog")
+    dialog._export()
+    assert captured[1:] == [({"epochs": "make_epochs", "epochs_eog": "eog"}, False)]
+
+    # The pipeline is exported by default with the results of its functions.
+    function = HDFunction("epoch_raw", "MEEG", "operations", None, {})
+    function.outputs = function.results = ["epochs"]
+    monkeypatch.setattr(
+        "mne_pipeline_hd.gui.bids_export.selected_nodes",
+        lambda project: ([function], {"tfr": "a reason"}),
+    )
+    _parent2, dialog = _dialog(qtbot)
+    dialog.destination.setText(str(tmp_path / "bids"))
+    dialog.project.export_bids = lambda **kwargs: None
+    assert dialog.functions.item(1, 2).text() == "a reason"
+    dialog._export()
+    assert captured[2:] == [({"epochs": "hd_epoch_raw"}, True)]
+    dialog.export_functions.setChecked(False)
+    dialog._export()
+    assert captured[3:] == [({}, False)]
+    assert dialog.derivatives.item(0, 2).text() == "make_epochs"
+
+
+@pytest.mark.parametrize("released_mne_nodes", [False, True])
+def test_session_inference_selection_updates_correct_row(
+    qtbot, monkeypatch, tmp_path, released_mne_nodes
+):
     _parent, dialog = _dialog(qtbot, ["first", "second"])
     dialog.project.data_path = str(tmp_path)
-    dialog.selected_only.setChecked(True)
     dialog.recordings.item(0, 0).setCheckState(Qt.Unchecked)
     calls = []
 
@@ -221,7 +342,10 @@ def test_session_inference_selection_updates_correct_row(qtbot, monkeypatch, tmp
         calls.append(path.parent.name)
         return {"dig": None, "meas_date": datetime(2020, 1, 1, tzinfo=UTC)}
 
-    monkeypatch.setattr("mne_pipeline_hd.gui.bids_export.mne.io.read_info", read_info)
+    _patch_read_info(monkeypatch, read_info)
+    if released_mne_nodes:
+        # Released versions can't read headers in threads yet.
+        monkeypatch.setitem(sys.modules, "mne_nodes.backend.fif_header", None)
     qtbot.mouseClick(dialog.infer_sessions_button, Qt.LeftButton)
     qtbot.waitUntil(dialog.infer_sessions_button.isEnabled)
     assert calls == ["second"]
@@ -286,8 +410,8 @@ def test_optional_regex_group_and_quantifier():
 def test_letter_run_labels_dialog(qtbot, monkeypatch, pattern):
     _parent, dialog = _dialog(qtbot, ["pp1a_256_b", "pp1a_256_a"])
     dialog.project.data_path = "unused"
-    monkeypatch.setattr(
-        "mne_pipeline_hd.gui.bids_export.mne.io.read_info",
+    _patch_read_info(
+        monkeypatch,
         lambda path: pytest.fail("Applying a regex must not read recording headers"),
     )
     dialog.filename_pattern.setText(pattern)
@@ -312,7 +436,7 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
         day = 2 if path.parent.name == names[2] else 1
         return {"dig": None, "meas_date": datetime(2020, 1, day, tzinfo=UTC)}
 
-    monkeypatch.setattr("mne_pipeline_hd.gui.bids_export.mne.io.read_info", read_info)
+    _patch_read_info(monkeypatch, read_info)
     dialog.filename_pattern.setText("{subject}_{task}_{run}")
     qtbot.mouseClick(dialog.apply_pattern_button, Qt.LeftButton)
     assert calls == []
@@ -327,9 +451,7 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
             raise RuntimeError("Test did not release metadata reader")
         return read_info(path)
 
-    monkeypatch.setattr(
-        "mne_pipeline_hd.gui.bids_export.mne.io.read_info", slow_read_info
-    )
+    _patch_read_info(monkeypatch, slow_read_info)
     qtbot.mouseClick(dialog.infer_sessions_button, Qt.LeftButton)
     try:
         qtbot.waitUntil(started.is_set)
@@ -337,8 +459,9 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
         assert not dialog.recordings.isEnabled()
         assert not dialog.infer_sessions_button.isEnabled()
         qtbot.waitUntil(
-            lambda: "Reading metadata"
-            in dialog.session_worker_dialog.progress_label.text()
+            lambda: (
+                "Reading metadata" in dialog.session_worker_dialog.progress_label.text()
+            )
         )
     finally:
         release.set()
@@ -349,8 +472,10 @@ def test_pattern_shows_inferred_sessions(qtbot, monkeypatch, tmp_path):
         "visit",
         "01",
     ]
-    assert len(calls) == 3
-    assert calls[0] == tmp_path / names[0] / f"{names[0]}-raw.fif"
+    # The files are read in several threads, so in any order.
+    assert sorted(calls) == sorted(
+        tmp_path / name / f"{name}-raw.fif" for name in names
+    )
     assert dialog.mris.item(0, 1).text() == "pp1"
 
 
@@ -371,7 +496,7 @@ def test_pattern_inference_errors_leave_tables_unchanged(
             raise FileNotFoundError("Missing recording")
         return {"dig": None, "meas_date": None}
 
-    monkeypatch.setattr("mne_pipeline_hd.gui.bids_export.mne.io.read_info", read_info)
+    _patch_read_info(monkeypatch, read_info)
     dialog.filename_pattern.setText("{subject}_{task}_{run}")
     qtbot.mouseClick(dialog.apply_pattern_button, Qt.LeftButton)
     before = dialog._mapping()
@@ -386,8 +511,8 @@ def test_pattern_inference_errors_leave_tables_unchanged(
 def test_session_inference_skips_filled_sessions(qtbot, monkeypatch):
     _parent, dialog = _dialog(qtbot)
     dialog.recordings.item(0, 2).setText("manual")
-    monkeypatch.setattr(
-        "mne_pipeline_hd.gui.bids_export.mne.io.read_info",
+    _patch_read_info(
+        monkeypatch,
         lambda path: pytest.fail("Filled sessions do not need metadata"),
     )
     qtbot.mouseClick(dialog.infer_sessions_button, Qt.LeftButton)
@@ -527,6 +652,11 @@ def test_project_export_api(monkeypatch, tmp_path):
                 "dataset_description": None,
                 "selected_only": False,
                 "shared_mris": (),
+                "overwrite": False,
+                "delete_other_files": False,
+                "copy_watershed": False,
+                "derivatives": None,
+                "export_functions": False,
             },
         )
     ]

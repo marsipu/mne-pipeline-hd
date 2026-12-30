@@ -19,8 +19,12 @@ from qtpy.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -38,6 +42,32 @@ from mne_pipeline_hd.pipeline.bids import (
     infer_bids_sessions,
     validate_bids_mapping,
 )
+from mne_pipeline_hd.pipeline.bids_derivatives import (
+    DERIVATIVES,
+    available_derivatives,
+    default_node,
+    validate_derivatives,
+)
+from mne_pipeline_hd.pipeline.node_plugin import result_nodes, selected_nodes
+
+
+class CheckBoxDelegate(QStyledItemDelegate):
+    """Outline checkboxes, which are hardly visible in tables when unchecked."""
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        if index.data(Qt.CheckStateRole) is None:
+            return
+        option = QStyleOptionViewItem(option)
+        self.initStyleOption(option, index)
+        rect = option.widget.style().subElementRect(
+            QStyle.SE_ItemViewItemCheckIndicator, option, option.widget
+        )
+        painter.save()
+        painter.setPen(option.palette.text().color())
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(rect.adjusted(0, 0, -1, -1))
+        painter.restore()
 
 
 class DatasetDescriptionDialog(QDialog):
@@ -97,18 +127,49 @@ class DatasetDescriptionDialog(QDialog):
 
 
 class BIDSExportDialog(QDialog):
+    """Export a project as a BIDS dataset with a pipeline for mne-nodes.
+
+    The tabs are the steps of the export: the recordings, the functions which become
+    the pipeline, their saved results and the destination.
+    """
+
     def __init__(self, main_win):
         super().__init__(main_win)
         self.project = main_win.ct.pr
         self.dataset_description = {}
-        self.setWindowTitle("Export project to BIDS")
-        recordings, mri_subjects = default_bids_mapping(self.project)
+        self.setWindowTitle("Export project to BIDS and mne-nodes")
+        self.select_buttons = []
+        main_layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        main_layout.addWidget(self.tabs)
+        self._add_recordings()
+        self._add_functions()
+        self._add_derivatives()
+        self._add_destination()
+        self.export_button = QPushButton("Export project")
+        self.export_button.clicked.connect(self._export)
+        main_layout.addWidget(self.export_button)
+        # The pipeline is exported by default, if there are functions for it.
+        self.export_functions.setChecked(self.export_functions.isEnabled())
+        self.resize(1000, 750)
+        self.open()
 
-        layout = QVBoxLayout(self)
+    def _add_tab(self, title):
+        """Add a tab for the next step and return its layout."""
+        tab = QWidget()
+        self.tabs.addTab(tab, f"{self.tabs.count() + 1}. {title}")
+        return QVBoxLayout(tab)
+
+    def _add_recordings(self):
+        """Add the step to select recordings and MRIs with their BIDS labels."""
+        recordings, mri_subjects = default_bids_mapping(self.project)
+        layout = self._add_tab("Recordings")
         info = QLabel(
-            "Export all original recordings, all empty-room recordings, events from "
-            "the active parameter preset, T1 images, FreeSurfer reconstructions and "
-            "existing transforms. No epochs or other pipeline derivatives are exported.\n"
+            "Export the checked original recordings and FreeSurfer reconstructions with "
+            "T1 images, empty-room recordings, existing transforms and events from the "
+            "active parameter preset. If recordings are unchecked, only empty-room "
+            "recordings assigned to checked ones are exported. The selected event IDs "
+            "become conditions of mne-nodes.\n"
             "Review the suggested labels below. Recordings sharing a participant MRI "
             "must use the same subject. Mark shared anatomy using Shared template "
             "to allow different subjects. Empty sessions are inferred at export from matching "
@@ -145,8 +206,6 @@ class BIDSExportDialog(QDialog):
         self.pattern_status.setWordWrap(True)
         self.pattern_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         layout.addWidget(self.pattern_status)
-        self.selected_only = QCheckBox("Export selected items only (checked rows)")
-        layout.addWidget(self.selected_only)
         self.tables = QSplitter(Qt.Horizontal)
         recordings_panel = QWidget(self)
         recordings_layout = QVBoxLayout(recordings_panel)
@@ -174,6 +233,8 @@ class BIDSExportDialog(QDialog):
                     item.setCheckState(Qt.Checked)
                 self.recordings.setItem(row, column, item)
         self.recordings.resizeColumnsToContents()
+        self.recordings.setItemDelegate(CheckBoxDelegate(self.recordings))
+        recordings_layout.addLayout(self._select_buttons(self.recordings))
         recordings_layout.addWidget(self.recordings)
         self.tables.addWidget(recordings_panel)
         mri_panel = QWidget(self)
@@ -204,20 +265,49 @@ class BIDSExportDialog(QDialog):
             )
             self.mris.setItem(row, 2, shared_item)
         self.mris.resizeColumnsToContents()
+        self.mris.setItemDelegate(CheckBoxDelegate(self.mris))
+        mri_layout.addLayout(self._select_buttons(self.mris))
         mri_layout.addWidget(self.mris)
         self.tables.addWidget(mri_panel)
         self.tables.setStretchFactor(0, 2)
         self.tables.setStretchFactor(1, 1)
-        layout.addWidget(self.tables)
+        layout.addWidget(self.tables, 1)
 
+    def _add_destination(self):
+        """Add the step to choose the destination and other options."""
+        layout = self._add_tab("Destination")
         destination_layout = QHBoxLayout()
         self.destination = QLineEdit()
-        self.destination.setPlaceholderText("New or empty BIDS destination directory")
+        self.destination.setPlaceholderText(
+            "New, empty or existing BIDS destination directory"
+        )
         destination_layout.addWidget(self.destination)
         browse = QPushButton("Browse")
         browse.clicked.connect(self._browse)
         destination_layout.addWidget(browse)
         layout.addLayout(destination_layout)
+        self.overwrite = QCheckBox("Overwrite existing files")
+        self.overwrite.setToolTip(
+            "Replace files in an existing dataset that are also part of this export. "
+            "If unchecked, they are kept and only missing files are added."
+        )
+        layout.addWidget(self.overwrite)
+        self.delete_other_files = QCheckBox("Delete files not part of this export")
+        self.delete_other_files.setToolTip(
+            "Permanently delete files in an existing dataset that this export would "
+            "not write, including other derivatives and unselected items. "
+            "Hidden top-level entries such as .git are kept."
+        )
+        layout.addWidget(self.delete_other_files)
+        self.copy_watershed = QCheckBox(
+            "Copy watershed BEM with FreeSurfer segmentations"
+        )
+        self.copy_watershed.setToolTip(
+            "Include the bem/watershed folder and the BEM surfaces "
+            "(e.g. bem/inner_skull.surf) of each exported segmentation, "
+            "if available."
+        )
+        layout.addWidget(self.copy_watershed)
 
         self.description_button = QPushButton("Dataset description...")
         self.description_button.clicked.connect(self._edit_description)
@@ -232,10 +322,126 @@ class BIDSExportDialog(QDialog):
         )
         warning.setWordWrap(True)
         layout.addWidget(warning)
-        self.export_button = QPushButton("Export project")
-        self.export_button.clicked.connect(self._export)
-        layout.addWidget(self.export_button)
-        self.open()
+        layout.addStretch()
+
+    def _add_functions(self):
+        """Add the step to export the selected functions as a pipeline."""
+        layout = self._add_tab("Functions")
+        functions, skipped = selected_nodes(self.project)
+        self.nodes = result_nodes(functions)
+        help_label = QLabel(
+            "The functions selected in the main window become a pipeline of mne-nodes, "
+            "with the parameters of the active preset. Their saved results count as "
+            "computed, so select the functions and the preset which computed them "
+            "before the export. mne-pipeline-hd must be installed together with "
+            "mne-nodes to run the pipeline."
+        )
+        help_label.setWordWrap(True)
+        layout.addWidget(help_label)
+        self.export_functions = QCheckBox("Export the functions as a pipeline")
+        self.export_functions.setEnabled(bool(functions))
+        self.export_functions.toggled.connect(self._functions_toggled)
+        layout.addWidget(self.export_functions)
+        rows = [
+            (
+                function.name,
+                "Node" if function.reason is None else "Node with its saved results",
+                function.reason or "",
+            )
+            for function in functions
+        ]
+        rows += [(name, "Not exported", reason) for name, reason in skipped.items()]
+        if not rows:
+            layout.addWidget(QLabel("No functions are selected in the main window."))
+        self.functions = QTableWidget(len(rows), 3)
+        self.functions.setHorizontalHeaderLabels(["Function", "In mne-nodes", "Reason"])
+        self.functions.setEditTriggers(QTableWidget.NoEditTriggers)
+        for row, texts in enumerate(rows):
+            for column, text in enumerate(texts):
+                self.functions.setItem(row, column, QTableWidgetItem(text))
+        self.functions.resizeColumnsToContents()
+        self.functions.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.functions, 1)
+
+    def _add_derivatives(self):
+        """Add the step to select saved results."""
+        layout = self._add_tab("Saved results")
+        counts = available_derivatives(self.project)
+        self.derivatives = QTableWidget(len(counts), 3)
+        self.derivatives.setHorizontalHeaderLabels(
+            ["Saved results", "Recordings", "Node in mne-nodes"]
+        )
+        for row, (key, count) in enumerate(counts.items()):
+            item = QTableWidgetItem(DERIVATIVES[key].name)
+            item.setData(Qt.UserRole, key)
+            item.setFlags((item.flags() & ~Qt.ItemIsEditable) | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Unchecked)
+            count_item = QTableWidgetItem(f"{count} of {len(self.project.all_meeg)}")
+            count_item.setFlags(count_item.flags() & ~Qt.ItemIsEditable)
+            node_item = QTableWidgetItem(default_node(self.project, key))
+            for column, cell in enumerate((item, count_item, node_item)):
+                self.derivatives.setItem(row, column, cell)
+        self.derivatives.resizeColumnsToContents()
+        self.derivatives.horizontalHeader().setStretchLastSection(True)
+        self.derivatives.setItemDelegate(CheckBoxDelegate(self.derivatives))
+        help_label = QLabel(
+            "mne-nodes finds saved results by the name of the node computing them. "
+            "Results of the exported functions have their nodes already. For others, "
+            "enter the node names of your own pipeline."
+            if counts
+            else "The active parameter preset has no saved results."
+        )
+        help_label.setToolTip(
+            "The suggested nodes are from the plugins simple-functions and "
+            "mne-functions. Add the output for nodes with several outputs, "
+            "e.g. tfr_morlet:power."
+        )
+        help_label.setWordWrap(True)
+        layout.addWidget(help_label)
+        layout.addLayout(self._select_buttons(self.derivatives))
+        layout.addWidget(self.derivatives, 1)
+
+    def _functions_toggled(self, checked):
+        """Use the nodes of the exported functions for their saved results."""
+        nodes = self.nodes if checked else {}
+        for row in range(self.derivatives.rowCount()):
+            item = self.derivatives.item(row, 0)
+            key = item.data(Qt.UserRole)
+            if key in nodes:
+                item.setCheckState(Qt.Checked)
+            self.derivatives.item(row, 2).setText(
+                nodes.get(key) or default_node(self.project, key)
+            )
+            if not checked and key in self.nodes:
+                item.setCheckState(Qt.Unchecked)
+
+    def _selected_derivatives(self):
+        """Return the node of each checked result."""
+        return {
+            self.derivatives.item(row, 0)
+            .data(Qt.UserRole): self.derivatives.item(row, 2)
+            .text()
+            .strip()
+            for row in range(self.derivatives.rowCount())
+            if self.derivatives.item(row, 0).checkState() == Qt.Checked
+        }
+
+    def _select_buttons(self, table):
+        """Create buttons to check or uncheck all rows of a table."""
+
+        def select(state):
+            for row in range(table.rowCount()):
+                table.item(row, 0).setCheckState(state)
+
+        layout = QHBoxLayout()
+        for text, state in (("Select all", Qt.Checked), ("Select none", Qt.Unchecked)):
+            button = QPushButton(text)
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda _checked=False, state=state: select(state))
+            layout.addWidget(button)
+            self.select_buttons.append(button)
+        layout.addStretch()
+        return layout
 
     def _edit_description(self):
         self.description_dialog = DatasetDescriptionDialog(
@@ -248,7 +454,7 @@ class BIDSExportDialog(QDialog):
         self.dataset_description = self.description_dialog.metadata()
 
     def _browse(self):
-        destination = compat.getexistingdirectory(self, "Choose empty BIDS directory")
+        destination = compat.getexistingdirectory(self, "Choose BIDS directory")
         if destination:
             self.destination.setText(destination)
 
@@ -269,6 +475,14 @@ class BIDSExportDialog(QDialog):
             if not selected or self.mris.item(row, 0).checkState() == Qt.Checked
         }
         return recordings, mri_subjects
+
+    def _selected_only(self):
+        """Return whether any recording or MRI is excluded from the export."""
+        return any(
+            table.item(row, 0).checkState() != Qt.Checked
+            for table in (self.recordings, self.mris)
+            for row in range(table.rowCount())
+        )
 
     def _shared_mris(self):
         return frozenset(
@@ -305,9 +519,8 @@ class BIDSExportDialog(QDialog):
         )
 
     def _infer_sessions(self):
-        recordings, mri_subjects = self._mapping(
-            selected=self.selected_only.isChecked()
-        )
+        recordings, mri_subjects = self._mapping(selected=True)
+        selected_only = self._selected_only()
         if all(recording.session for recording in recordings):
             self.pattern_status.setText("No blank sessions to infer.")
             return
@@ -317,7 +530,7 @@ class BIDSExportDialog(QDialog):
                 recordings,
                 mri_subjects,
                 allow_missing_sessions=True,
-                allow_subset=self.selected_only.isChecked(),
+                allow_subset=selected_only,
                 shared_mris=self._shared_mris(),
             )
         except ValueError as error:
@@ -330,26 +543,42 @@ class BIDSExportDialog(QDialog):
             self._infer_session_metadata,
             recordings=recordings,
             mri_subjects=mri_subjects,
-            selected_only=self.selected_only.isChecked(),
+            selected_only=selected_only,
             shared_mris=self._shared_mris(),
             title="Inferring BIDS sessions",
             return_exception=True,
         )
         self.session_worker_dialog.thread_finished.connect(self._sessions_finished)
 
+    def _read_infos(self, names, worker_signals):
+        data_path = Path(self.project.data_path)
+        paths = {name: data_path / name / f"{name}-raw.fif" for name in names}
+        try:
+            from mne_nodes.backend.fif_header import read_fif_info
+            from mne_nodes.backend.threads import map_threads
+        except ImportError:
+            # Not in released versions of mne-nodes yet, read one by one instead.
+            infos = {}
+            worker_signals.pgbar_max.emit(len(names))
+            for number, (name, path) in enumerate(paths.items(), 1):
+                worker_signals.pgbar_text.emit(f"Reading metadata: {name}")
+                infos[name] = mne.io.read_info(path)
+                worker_signals.pgbar_n.emit(number)
+            return infos
+        results = map_threads(
+            lambda name: read_fif_info(paths[name]),
+            names,
+            worker_signals=worker_signals,
+            text=lambda name: f"Reading metadata: {name}",
+        )
+        return dict(zip(names, results, strict=True))
+
     def _infer_session_metadata(
         self, recordings, mri_subjects, selected_only, shared_mris, worker_signals
     ):
-        infos = {}
-        worker_signals.pgbar_max.emit(len(recordings) + 1)
-        for index, recording in enumerate(recordings, 1):
-            worker_signals.pgbar_text.emit(f"Reading metadata: {recording.name}")
-            infos[recording.name] = mne.io.read_info(
-                Path(self.project.data_path)
-                / recording.name
-                / f"{recording.name}-raw.fif"
-            )
-            worker_signals.pgbar_n.emit(index)
+        infos = self._read_infos(
+            [recording.name for recording in recordings], worker_signals
+        )
         worker_signals.pgbar_text.emit(
             "Grouping digitization points and measurement dates..."
         )
@@ -361,7 +590,6 @@ class BIDSExportDialog(QDialog):
             allow_subset=selected_only,
             shared_mris=shared_mris,
         )
-        worker_signals.pgbar_n.emit(len(recordings) + 1)
         worker_signals.pgbar_text.emit("Session inference complete.")
         return derived
 
@@ -372,7 +600,7 @@ class BIDSExportDialog(QDialog):
             self.apply_pattern_button,
             self.infer_sessions_button,
             self.export_button,
-            self.selected_only,
+            *self.select_buttons,
         ):
             widget.setEnabled(enabled)
 
@@ -390,25 +618,51 @@ class BIDSExportDialog(QDialog):
             f"Session inference complete for {len(result)} recordings. Review labels before export."
         )
 
+    def _confirm_deletion(self, destination):
+        if not destination.is_dir() or not any(destination.iterdir()):
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Delete other files?",
+            f"All files in {destination} that are not part of this export will be "
+            "permanently deleted, including other derivatives and unselected "
+            "recordings or MRIs. Continue?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return answer == QMessageBox.Yes
+
     def _export(self):
         destination = self.destination.text().strip()
         if not destination:
+            self.tabs.setCurrentIndex(3)
             QMessageBox.warning(self, "BIDS export", "Set a destination directory.")
             return
-        recordings, mri_subjects = self._mapping(
-            selected=self.selected_only.isChecked()
-        )
+        recordings, mri_subjects = self._mapping(selected=True)
+        selected_only = self._selected_only()
         try:
             validate_bids_mapping(
                 self.project,
                 recordings,
                 mri_subjects,
                 allow_missing_sessions=True,
-                allow_subset=self.selected_only.isChecked(),
+                allow_subset=selected_only,
                 shared_mris=self._shared_mris(),
             )
         except ValueError as error:
+            self.tabs.setCurrentIndex(0)
             QMessageBox.warning(self, "Invalid BIDS labels", str(error))
+            return
+        derivatives = self._selected_derivatives()
+        try:
+            validate_derivatives(derivatives)
+        except ValueError as error:
+            self.tabs.setCurrentIndex(2)
+            QMessageBox.warning(self, "Invalid nodes", str(error))
+            return
+        if self.delete_other_files.isChecked() and not self._confirm_deletion(
+            Path(destination).expanduser()
+        ):
             return
         self.export_button.setEnabled(False)
         self.worker_dialog = WorkerDialog(
@@ -419,8 +673,13 @@ class BIDSExportDialog(QDialog):
             mri_subjects=mri_subjects,
             anonymize=self.anonymize.isChecked(),
             dataset_description=dict(self.dataset_description),
-            selected_only=self.selected_only.isChecked(),
+            selected_only=selected_only,
             shared_mris=self._shared_mris(),
+            overwrite=self.overwrite.isChecked(),
+            delete_other_files=self.delete_other_files.isChecked(),
+            copy_watershed=self.copy_watershed.isChecked(),
+            derivatives=derivatives,
+            export_functions=self.export_functions.isChecked(),
             title="Exporting project to BIDS",
             show_console=True,
             return_exception=True,
