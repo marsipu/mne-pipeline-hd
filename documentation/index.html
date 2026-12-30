@@ -7,7 +7,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>Exporting a project to BIDS &#8212; mne-pipeline-hd 0.1.0.dev1+g4cc24269c documentation</title>
+    <title>Exporting a project to BIDS and MNE-Nodes &#8212; mne-pipeline-hd 0.1.0.dev1+g8b267629f documentation</title>
   
   
   
@@ -37,7 +37,7 @@
   <link rel=preload as=script href="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
 <link rel=preload as=script href="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
-    <script src="../_static/documentation_options.js?v=4023ff48"></script>
+    <script src="../_static/documentation_options.js?v=89094d0a"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'documentation/index';</script>
@@ -118,7 +118,7 @@
   
   
   
-    <p class="title logo__title">mne-pipeline-hd 0.1.0.dev1+g4cc24269c documentation</p>
+    <p class="title logo__title">mne-pipeline-hd 0.1.0.dev1+g8b267629f documentation</p>
   
 </a></div>
     
@@ -413,7 +413,7 @@
         <i class="fa-solid fa-house"></i>
       </a>
     </li>
-    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Exporting a project to BIDS</span></li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Exporting a project to BIDS and MNE-Nodes</span></li>
   </ul>
 </nav>
 </div>
@@ -430,17 +430,95 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section id="exporting-a-project-to-bids">
-<h1>Exporting a project to BIDS<a class="headerlink" href="#exporting-a-project-to-bids" title="Link to this heading">#</a></h1>
-<p>Choose <strong>Export &gt; Export project to BIDS</strong> to copy a project using MNE-BIDS.
-The source project is not modified. Select a new or empty destination directory;
-existing datasets are never overwritten or merged. The destination is published
-only after the complete export succeeds.</p>
+  <section id="exporting-a-project-to-bids-and-mne-nodes">
+<h1>Exporting a project to BIDS and MNE-Nodes<a class="headerlink" href="#exporting-a-project-to-bids-and-mne-nodes" title="Link to this heading">#</a></h1>
+<p>Choose <strong>Export &gt; Export project to BIDS and mne-nodes</strong> to copy a project using
+MNE-BIDS, together with its pipeline for MNE-Nodes. The tabs of the dialog are the
+steps of the export:</p>
+<ol class="arabic simple">
+<li><p><strong>Recordings</strong>: check the recordings and MRIs to export and review their labels.</p></li>
+<li><p><strong>Functions</strong>: the functions selected in the main window become a pipeline (see
+<a class="reference internal" href="#continuing-in-mne-nodes">Continuing in MNE-Nodes</a>). Uncheck <strong>Export the functions as a pipeline</strong> to
+export only the dataset.</p></li>
+<li><p><strong>Saved results</strong>: check the results of the active parameter preset to export.
+Results of the exported functions are checked already.</p></li>
+<li><p><strong>Destination</strong>: choose the folder, what happens to existing files, and whether to
+anonymize the recordings.</p></li>
+</ol>
+<p>The source project is not modified. Select a new or empty destination directory,
+or an existing BIDS dataset (see <a class="reference internal" href="#exporting-into-an-existing-dataset">Exporting into an existing dataset</a>). The
+destination is changed only after the complete export has been prepared.</p>
 <p>The export WorkerDialog shows stage-based progress for reading recording
 metadata, session/coordinate preparation, empty-room and participant recordings,
 FreeSurfer reconstructions, transforms and final publication. Large individual
 recordings or FreeSurfer directories can take time without advancing the bar;
 progress counts completed work items, not bytes or estimated time.</p>
+<section id="exporting-into-an-existing-dataset">
+<h2>Exporting into an existing dataset<a class="headerlink" href="#exporting-into-an-existing-dataset" title="Link to this heading">#</a></h2>
+<p>A destination that is not empty must contain a <code class="docutils literal notranslate"><span class="pre">dataset_description.json</span></code>, and must
+not contain the project or FreeSurfer source folders. Two independent options, both
+off by default, control what happens to the files already in it:</p>
+<ul class="simple">
+<li><p><strong>Overwrite existing files</strong> replaces files that are also part of this export.
+Otherwise they are kept and only missing files are added. Recordings which are
+completely exported already are then not copied again. This includes
+<code class="docutils literal notranslate"><span class="pre">README</span></code> and <code class="docutils literal notranslate"><span class="pre">dataset_description.json</span></code>, so changed dataset-description
+entries only take effect with this option.</p></li>
+<li><p><strong>Delete files not part of this export</strong> permanently deletes all files this
+export would not write, after a confirmation. This includes derivatives from other
+software, and unchecked recordings or MRIs.
+Hidden top-level entries such as <code class="docutils literal notranslate"><span class="pre">.git</span></code> or <code class="docutils literal notranslate"><span class="pre">.bidsignore</span></code> are kept, and
+linked directories are not followed. Otherwise all these files are kept.</p></li>
+</ul>
+<p><code class="docutils literal notranslate"><span class="pre">participants.tsv</span></code> and <code class="docutils literal notranslate"><span class="pre">*_scans.tsv</span></code> are always merged row by row, so that they
+list both kept and newly exported data. For entries in both tables the new values are
+used only when overwriting; additional columns are preserved. Entries that are not
+part of this export are removed only when deleting other files.</p>
+<p>The complete export is prepared before any existing file is changed, so a failed
+export leaves the existing dataset unchanged. An error while the prepared files are
+moved into the dataset (for example a file opened by another program) can leave it
+partially updated; repeat the export in this case. When labels were changed since the
+last export, files with the previous labels remain unless other files are deleted.
+Anonymization determines its date shift for each export, so relative timing between
+kept and newly exported recordings may not be preserved.</p>
+</section>
+<section id="continuing-in-mne-nodes">
+<h2>Continuing in MNE-Nodes<a class="headerlink" href="#continuing-in-mne-nodes" title="Link to this heading">#</a></h2>
+<p>Before the export, select the functions and the parameter preset which computed your
+results in the main window. Each function becomes a node <code class="docutils literal notranslate"><span class="pre">hd_&lt;function&gt;</span></code>, which runs
+the unchanged function with the current parameters, event IDs, bad channels and
+excluded ICA components. The exported results count as already computed by these nodes.</p>
+<p>Open the pipeline <code class="docutils literal notranslate"><span class="pre">code/mne-nodes/hd_&lt;project&gt;.json</span></code> of the dataset in MNE-Nodes. If
+it asks for the plugin, select the folder <code class="docutils literal notranslate"><span class="pre">hd_&lt;project&gt;</span></code> next to it. MNE-Pipeline-HD
+must be installed in the same environment. In existing datasets, a number is added to
+the names unless <strong>Overwrite existing files</strong> is checked.</p>
+<ul class="simple">
+<li><p>Functions which use other recordings with <code class="docutils literal notranslate"><span class="pre">MEEG(...)</span></code> become nodes of subjects. They
+get all recordings of the subject in the dataset, and all of these get the same
+result. Their saved results are not exported, since MNE-Pipeline-HD computes them for
+each recording, which can depend on the order.</p></li>
+<li><p>Functions for the whole project, e.g. comparisons of groups, become nodes of all
+selected groups. Functions which load another project are not exported.</p></li>
+<li><p>Nodes of subjects and all groups need a version of MNE-Nodes which provides them.
+Otherwise, and for other functions which can’t run as nodes, the nodes return saved
+results which are exportable, also after you computed the data before them again. The
+same applies to functions which need the data of such functions.</p></li>
+<li><p>The selected groups become custom groups of MNE-Nodes, also in anonymized exports, and
+functions for groups become nodes of groups. They need a version of MNE-Nodes which
+provides <code class="docutils literal notranslate"><span class="pre">current_group</span></code>. Files they write to the folder for grand averages are in
+<code class="docutils literal notranslate"><span class="pre">derivatives/hd_&lt;project&gt;/grand_averages</span></code>.</p></li>
+<li><p>The basic functions for grand averages of evokeds, source estimates and label time
+courses average the recordings of each subject first, so that all subjects count
+equally. Turn off <code class="docutils literal notranslate"><span class="pre">average_subjects</span></code> to weight all recordings equally as
+MNE-Pipeline-HD does.</p></li>
+<li><p>If a function morphs to another segmentation, e.g. <code class="docutils literal notranslate"><span class="pre">fsaverage</span></code>, this is exported as a
+shared template.</p></li>
+<li><p>If only some recordings have an empty-room recording, the nodes run without it.</p></li>
+</ul>
+<p>The selected event IDs become conditions of MNE-Nodes. Recordings with different event
+IDs or selections get different condition sets. Selections which are Python code can’t
+be converted and are reported.</p>
+</section>
 <section id="dataset-description">
 <h2>Dataset description<a class="headerlink" href="#dataset-description" title="Link to this heading">#</a></h2>
 <p>Click <strong>Dataset description…</strong> to edit the root <code class="docutils literal notranslate"><span class="pre">dataset_description.json</span></code>
@@ -567,20 +645,22 @@ infers any sessions left blank.</p>
 </section>
 <section id="exported-data">
 <h2>Exported data<a class="headerlink" href="#exported-data" title="Link to this heading">#</a></h2>
-<p>By default the entire project is exported. Enable <strong>Export selected items only
-(checked rows)</strong> to use the checkboxes in the first column of each table.
+<p>By default the entire project is exported. Uncheck recordings or FreeSurfer subjects
+in the first column of the tables to exclude them. <strong>Select all</strong> and <strong>Select none</strong>
+above each table change all of its rows.
 Recording and FreeSurfer selections are independent: selecting a recording does
 not force its MRI to be exported. Included MRIs must still have consistent BIDS
-subject labels. Only empty-room recordings assigned to included recordings are
-automatically included in this mode; unrelated empty-room recordings are omitted.
+subject labels. If any recording is excluded, only empty-room recordings assigned to
+included recordings are exported; otherwise all of them are.
+Files of excluded items which already exist in the destination are kept, unless
+<strong>Delete files not part of this export</strong> is enabled.
 Unselected files are not opened or required to exist. Selecting only FreeSurfer
 subjects is supported; an entirely empty selection is rejected. Session inference
-also respects the selection when the toggle is enabled. Regex application still
+also respects the selection. Regex application still
 operates on all rows.</p>
 <p>The export includes:</p>
 <ul class="simple">
-<li><p>All original MEG/EEG recordings by default, or checked recordings in selection
-mode. MNE-BIDS writes
+<li><p>All checked original MEG/EEG recordings. MNE-BIDS writes
 available recording metadata, annotations, channel information, digitization
 and participant information. Project bad-channel assignments are included.
 EEG/iEEG recordings stored as FIF are converted to BrainVision using pybv.</p></li>
@@ -590,8 +670,8 @@ event-ID mapping read directly at export time from
 in-memory mapping or just labels selected for epoching. Save event-ID edits
 before exporting. A missing or invalid event-ID JSON file fails the export
 explicitly. Unlabelled event codes receive <code class="docutils literal notranslate"><span class="pre">event/&lt;code&gt;</span></code> descriptions.</p></li>
-<li><p>All original empty-room recordings, including unassigned recordings, under
-<code class="docutils literal notranslate"><span class="pre">sub-emptyroom</span></code>. Measurement dates are required. Recordings sharing a date
+<li><p>Original empty-room recordings, including unassigned recordings if no recording
+is excluded, under <code class="docutils literal notranslate"><span class="pre">sub-emptyroom</span></code>. Measurement dates are required. Recordings sharing a date
 have distinct run numbers. Assigned recordings are linked through MNE-BIDS’
 <code class="docutils literal notranslate"><span class="pre">AssociatedEmptyRoom</span></code> metadata.</p></li>
 <li><p>Available <code class="docutils literal notranslate"><span class="pre">mri/T1.mgz</span></code> images as BIDS T1w images. These are reconstructed T1
@@ -599,13 +679,28 @@ images; the exporter does not invent missing acquisition metadata or landmarks.<
 <li><p>Native FreeSurfer <code class="docutils literal notranslate"><span class="pre">mri</span></code>, <code class="docutils literal notranslate"><span class="pre">surf</span></code>, <code class="docutils literal notranslate"><span class="pre">label</span></code>, <code class="docutils literal notranslate"><span class="pre">stats</span></code> and <code class="docutils literal notranslate"><span class="pre">scripts</span></code>
 directories in <code class="docutils literal notranslate"><span class="pre">derivatives/freesurfer/sub-&lt;label&gt;</span></code>. Pipeline source models,
 BEM solutions and other files outside these reconstruction directories are
-excluded.</p></li>
+excluded, unless they are exported as saved results.</p></li>
+<li><p>Optionally the <code class="docutils literal notranslate"><span class="pre">bem/watershed</span></code> folder and the BEM surfaces <code class="docutils literal notranslate"><span class="pre">brain.surf</span></code>,
+<code class="docutils literal notranslate"><span class="pre">inner_skull.surf</span></code>, <code class="docutils literal notranslate"><span class="pre">outer_skull.surf</span></code> and <code class="docutils literal notranslate"><span class="pre">outer_skin.surf</span></code> in <code class="docutils literal notranslate"><span class="pre">bem</span></code> of
+each exported segmentation, with
+<strong>Copy watershed BEM with FreeSurfer segmentations</strong> (off by default, always on if
+an exported function computes the BEM). The original
+FreeSurfer subject name at the start of the file names is replaced by the exported
+folder name, e.g. <code class="docutils literal notranslate"><span class="pre">sub-001_inner_skull_surface</span></code>. Missing or
+unreadable BEM surfaces are created from the watershed folder. Segmentations
+without this folder are exported without it and a warning is logged.</p></li>
 <li><p>Existing recording-specific <code class="docutils literal notranslate"><span class="pre">*-trans.fif</span></code> files in
-<code class="docutils literal notranslate"><span class="pre">derivatives/mne-pipeline-hd</span></code> under their BIDS subject/session/task/run names.
-These remain native MNE transforms, not a standardized BIDS transform format.</p></li>
+<code class="docutils literal notranslate"><span class="pre">derivatives/mne-nodes</span></code>, where MNE-Nodes finds them automatically, for example
+<code class="docutils literal notranslate"><span class="pre">sub-001/ses-01/meg/sub-001_ses-01_task-rest_run-01_trans.fif</span></code>.
+These remain native MNE transforms, not a standardized BIDS transform format.
+In an existing dataset, <strong>Overwrite existing files</strong> also replaces transforms saved
+by MNE-Nodes for the same recordings. The <code class="docutils literal notranslate"><span class="pre">dataset_description.json</span></code> of an
+existing <code class="docutils literal notranslate"><span class="pre">derivatives/mne-nodes</span></code> folder is always kept.</p></li>
+<li><p>The saved results checked in the dialog, in <code class="docutils literal notranslate"><span class="pre">derivatives/mne-nodes</span></code>. Dipoles,
+connectivity and grand averages can’t be exported, and label time courses only with the
+Python API together with the functions.</p></li>
 </ul>
-<p>No epochs, evokeds, ICA, filtered recordings, covariance matrices, forward/inverse
-solutions, plots or other pipeline derivatives are copied. Missing optional
+<p>Plots are not copied. Missing optional
 events, T1 images or transforms are not generated. Missing original recordings
 or registered FreeSurfer reconstructions fail the export explicitly.</p>
 </section>
@@ -623,14 +718,19 @@ also identify participants. Review and sanitize these before sharing the dataset
 <section id="python-api">
 <h2>Python API<a class="headerlink" href="#python-api" title="Link to this heading">#</a></h2>
 <p><code class="docutils literal notranslate"><span class="pre">project.export_bids(destination,</span> <span class="pre">recordings=None,</span> <span class="pre">mri_subjects=None,</span>
-<span class="pre">anonymize=False)</span></code> exports the same data without opening the dialog. Use
+<span class="pre">anonymize=False)</span></code> exports the same data without opening the dialog. The keyword
+arguments <code class="docutils literal notranslate"><span class="pre">overwrite</span></code>, <code class="docutils literal notranslate"><span class="pre">delete_other_files</span></code> and <code class="docutils literal notranslate"><span class="pre">copy_watershed</span></code> (all <code class="docutils literal notranslate"><span class="pre">False</span></code>
+by default) correspond to the options described above; there is no confirmation
+before deleting files. <code class="docutils literal notranslate"><span class="pre">export_functions=True</span></code> exports the selected functions, and
+<code class="docutils literal notranslate"><span class="pre">derivatives</span></code> maps the saved results to their nodes, e.g. those from
+<code class="docutils literal notranslate"><span class="pre">mne_pipeline_hd.pipeline.node_plugin.result_nodes</span></code>. Use
 <code class="docutils literal notranslate"><span class="pre">default_bids_mapping(project)</span></code> from <code class="docutils literal notranslate"><span class="pre">mne_pipeline_hd.pipeline.bids</span></code> to obtain
 editable <code class="docutils literal notranslate"><span class="pre">BIDSRecording</span></code> objects and the FreeSurfer-name-to-BIDS-subject mapping.</p>
 </section>
 <section id="exporting-custom-functions-to-mne-nodes">
 <h2>Exporting custom functions to MNE-Nodes<a class="headerlink" href="#exporting-custom-functions-to-mne-nodes" title="Link to this heading">#</a></h2>
-<p>An experimental command exports some custom functions to a path-loaded
-MNE-Nodes plugin. The output directory must already exist and must not contain
+<p>This command is independent of the export dialog. It rewrites some custom functions
+into a path-loaded MNE-Nodes plugin, which doesn’t need MNE-Pipeline-HD to run. The output directory must already exist and must not contain
 the output files. For example, from a command prompt:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">python</span> <span class="o">-</span><span class="n">m</span> <span class="n">mne_pipeline_hd</span><span class="o">.</span><span class="n">pipeline</span><span class="o">.</span><span class="n">mne_nodes_export</span> <span class="n">diss_funcs</span><span class="o">.</span><span class="n">py</span> <span class="n">diss_funcs_functions</span><span class="o">.</span><span class="n">csv</span> <span class="n">output</span> <span class="o">--</span><span class="n">parameters</span> <span class="n">diss_funcs_parameters</span><span class="o">.</span><span class="n">csv</span>
 </pre></div>
@@ -714,6 +814,8 @@ parameter CSV explicitly when calling the API.</p>
   </div>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#exporting-into-an-existing-dataset">Exporting into an existing dataset</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#continuing-in-mne-nodes">Continuing in MNE-Nodes</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#dataset-description">Dataset description</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#shared-template-anatomy">Shared template anatomy</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#automatic-sessions">Automatic sessions</a></li>
@@ -750,7 +852,7 @@ parameter CSV explicitly when calling the API.</p>
 
   <p class="copyright">
     
-      © Copyright 2019-2026, Martin G. Schulz, Last updated 2026-12-30 11:54 UTC.
+      © Copyright 2019-2026, Martin G. Schulz, Last updated 2026-12-30 18:46 UTC.
       <br/>
     
   </p>
